@@ -1,93 +1,117 @@
-"""Sky 3rd PC, conservative reserve catch-up. Never rewrite a player's slot."""
-from pathlib import Path
-from struct import unpack_from as read,pack_into as put
-import os,time,sys
-root=Path(__file__).resolve().parent
-table=(root/'status.bin').read_bytes()
-def base(i,lv):
- vals=read('<11H',table,read('<H',table,2*i)[0]+22*(lv-3))
- if vals[0]!=lv:raise ValueError('growth table')
- return vals
-def row(i):return 0x1f48c+i*60
-def party(b):
- if len(b)!=184176:raise ValueError('size')
- team=read('<16I',b,0x1f42c)
- ids=[i for i in team if i!=255]
- if not ids or len(ids)!=len(set(ids)) or max(ids)>15:raise ValueError('party')
- for i in range(16):
-  if read('<H',b,row(i)+56)[0]!=i:raise ValueError('id')
- return set(ids)
-def level(b,i):
- lv=read('<H',b,row(i))[0]
- xp=read('<I',b,row(i)+20)[0]
- if not 90<=lv<=149 or not 10*lv**2<=xp<10*(lv+1)**2:raise ValueError('level')
- return lv
-def sync(src,known):
- active=party(src)
- goal=max(level(src,i) for i in active)
- out=bytearray(src)
- changed=[]
- for i in sorted((known-active)&set(range(16))):
-  o=row(i)
-  gear=read('<5H',src,0x1fc0c+10*i)
-  if gear[0] in (0,1000,65535) or not any(gear[1:3]):continue
-  lv=level(src,i)
-  if goal<=lv:continue
-  old,new=base(i,lv),base(i,goal)
-  hp=read('<II',src,o+4)
-  if max(hp)<old[1]//2:continue
-  put('<H',out,o,goal)
-  put('<I',out,o+20,10*goal**2)
-  for j,h in enumerate(hp):
-   if h:put('<I',out,o+4+j*4,h+new[1]-old[1])
-  for j,v in enumerate(read('<8H',src,o+24)):
-   n=v+new[3+j]-old[3+j]
-   if not 0<=n<=65535:raise ValueError('stat')
-   put('<H',out,o+24+2*j,n)
-  changed.append(i)
- return bytes(out),changed
-def process(folder,history):
- files=sorted(folder.glob('SVDAT[0-9][0-9][0-9].SAV'),key=lambda f:f.stat().st_mtime_ns)
- files=[f for f in files if f.name!='SVDAT099.SAV']
- if not files:return
- known=set(map(int,history.read_text().split())) if history.exists() else set()
- for f in files:
-  raw=f.read_bytes()
-  known.update(party(raw))
- history.write_text(' '.join(map(str,sorted(known))))
- out,changed=sync(raw,known)
- if not changed:return
- dest=folder/'SVDAT099.SAV'
- if dest.exists() or files[-1].read_bytes()!=raw:return
- with dest.open('xb') as stream:stream.write(out)
- return changed
-if __name__=='__main__':
- folder=Path.home()/'.local/share/Steam/userdata/USER_ID/251150/remote/TC'
- history=root/'seen-USER_ID'
- started=time.time_ns()
- prev=None
- def current():
-  return sorted((f.stat().st_mtime_ns,f.name) for f in folder.glob('SVDAT[0-9][0-9][0-9].SAV') if f.name!='SVDAT099.SAV')
- def running():
-  for f in Path('/proc').glob('[0-9]*/comm'):
-   try:
-    if f.read_bytes().lower().startswith(b'ed6_win3'):return f
-   except OSError:pass
- for _ in range(90):
-  game=running()
-  if game:break
-  time.sleep(1)
- while game and game.exists():
-  try:
-   slots=current()
-   if slots and slots!=prev:
-    time.sleep(1)
-    if slots!=current():continue
-    prev=slots
-    if slots[-1][0]<started:
-     if not history.exists():history.write_text(' '.join(map(str,party((folder/slots[-1][1]).read_bytes()))))
-     result='waiting for new save'
-    else:result=process(folder,history)
-    (root/'reserve.log').write_text(str(result or 'no new copy'))
-  except (OSError,ValueError) as exc:(root/'reserve.log').write_text(str(exc))
-  time.sleep(4)
+"""Supply the local game growth table and remember who has been deployed.
+
+The native plugin updates only the live reserve members. Only the game opens
+save files for writing, including ordinary saves and the quick-save slot.
+"""
+
+import struct
+import time
+
+from accounts import save_folder
+from install import fingerprint, replace
+from quick import SAVE_BYTES
+from runtime import ROOT, channel_path, current, game_folder
+from terrain import Archive
+
+MAGIC = 0x314C4B53
+GROWTH_SHA256 = "6ef4df5004ba7eb20213224f243ea2a8695aa1c0e6bb1ad1db1116b4fbfcb405"
+TEAM = struct.Struct("<16I")
+
+
+def growth_rows(game):
+    raw = Archive(game, "22").extract("t_status._dt")
+    if not raw or len(raw) != 61902 or fingerprint(raw) != GROWTH_SHA256:
+        raise ValueError("unsupported growth table")
+    result = bytearray()
+    for start in struct.unpack_from("<16H", raw):
+        first = start + 22 * (90 - 3)
+        rows = raw[first : first + 22 * 61]
+        if len(rows) != 22 * 61 or any(
+            lv != 90 + i for i, (lv,) in enumerate(struct.iter_unpack("<H20x", rows))
+        ):
+            raise ValueError("invalid character growth rows")
+        result.extend(rows)
+    return bytes(result)
+
+
+def party_mask(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != SAVE_BYTES:
+        return 0
+    with path.open("rb") as f:
+        f.seek(0x1F42C)
+        data = f.read(TEAM.size)
+        f.seek(0x26BF4)
+        scene = f.read(4)
+    if len(data) != TEAM.size or scene[2:] != b"\x21\0":
+        return 0
+    mask = 0
+    for member in TEAM.unpack(data):
+        if member == 255:
+            continue
+        if member >= 16 or mask & (1 << member):
+            return 0
+        mask |= 1 << member
+    return mask
+
+
+def observed(folder, history):
+    known = 0
+    if history.is_file() and not history.is_symlink():
+        for token in history.read_text().split():
+            if token.isdecimal() and 0 <= int(token) < 16:
+                known |= 1 << int(token)
+    for pattern in ("SVDAT[0-9][0-9][0-9].SAV", "Auto[0-9].sav"):
+        for path in folder.glob(pattern):
+            try:
+                known |= party_mask(path)
+            except OSError:
+                continue
+    return known
+
+
+class CatchUp:
+    def __init__(self, folder=None, root=ROOT):
+        folder = folder or save_folder()
+        channel = channel_path()
+        self.poll_at = 0
+        self.serial = 0
+        self.known = 0
+        self.channel = None
+        self.warned = False
+        self.started = time.monotonic()
+        if not folder or not channel:
+            return
+        self.history = root / ("seen-" + folder.parents[2].name)
+        self.known = observed(folder, self.history)
+        table = struct.pack("<II", MAGIC, self.known) + growth_rows(game_folder())
+        replace(channel.with_suffix(".levels"), table)
+        self.channel = channel
+
+    def poll(self):
+        now = time.monotonic()
+        if not self.channel or now < self.poll_at:
+            return
+        self.poll_at = now + 0.4
+        frame = current(self.channel)
+        if not frame or not frame.progress:
+            return
+        status, seen, _, serial, changed, target, *_ = frame.progress
+        if (
+            frame.field
+            and not self.warned
+            and (status == 2 or (not status and now - self.started > 15))
+        ):
+            self.warned = True
+            print("Reserve: game roster unavailable", flush=True)
+        if seen & ~self.known and seen < 65536:
+            known = self.known | seen
+            text = " ".join(str(i) for i in range(16) if known & (1 << i))
+            try:
+                replace(self.history, text.encode())
+            except OSError:
+                print("Reserve: could not remember party", flush=True)
+            self.known = known
+        if serial and serial != self.serial:
+            self.serial = serial
+            if changed and 90 <= target <= 150:
+                return f"{changed.bit_count()} 名后备队友已升到 {target} 级"

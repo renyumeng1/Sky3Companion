@@ -1,8 +1,26 @@
 #!/bin/sh
+# Preserve the original Steam command even if the helper cannot start.
 [ "$1" != "--" ] || shift
 if [ "$SteamAppId" = 436670 ] || [ "$SteamGameId" = 436670 ]; then
     here="$HOME/.local/state/claw-a8/sky3"
-    env -u LD_PRELOAD -u LD_LIBRARY_PATH systemd-run --user --unit=sky3-live --collect -p "StandardOutput=truncate:$here/status.log" -p StandardError=inherit /usr/bin/python3 -u "$here/turbo.py"
-    env -u LD_PRELOAD -u LD_LIBRARY_PATH systemd-run --user --unit=sky3-reserve --collect /usr/bin/python3 -B "$here/reserve.py"
+    game="${STEAM_COMPAT_INSTALL_PATH:-}"
+    if [ -z "$game" ] && [ -f "$here/game.path" ]; then
+        IFS= read -r game < "$here/game.path"
+    fi
+    game="${game:-$HOME/.local/share/Steam/steamapps/common/Trails in the Sky the 3rd}"
+    channel=$(mktemp /dev/shm/sky3-XXXXXXXXXXXX) || channel=""
+    export SKY3_CHANNEL="${channel#/dev/shm/sky3-}"
+    printf '%s\n' "$channel" > "$here/channel"
+    run_sky3_service() {
+        env -u LD_PRELOAD -u LD_LIBRARY_PATH systemd-run --user --unit="$1" --collect \
+            -p "WorkingDirectory=$here" -p "StandardOutput=truncate:$here/$2" \
+            -p StandardError=inherit --setenv="SKY3_GAME=$game" \
+            --setenv="SKY3_CHANNEL=$SKY3_CHANNEL" --setenv="SteamAppUser=$SteamAppUser" \
+            --setenv="STEAM_COMPAT_CLIENT_INSTALL_PATH=$STEAM_COMPAT_CLIENT_INSTALL_PATH" \
+            --setenv="SKY3_DISPLAY=${DISPLAY:-:1}" /usr/bin/python3 -Bu "$here/$3"
+    }
+    if ! run_sky3_service sky3-live status.log turbo.py; then
+        if [ -n "$channel" ]; then rm -f -- "$channel"; fi
+    fi
 fi
 exec "$@"

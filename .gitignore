@@ -15,6 +15,12 @@ __pycache__/
 *.lib
 *.exp
 *.zip
+*.tar.gz
+*.sha256
+atlas.json
+game.path
+installation.json
+seen-*
 *.log
 /dev/
 /build/
