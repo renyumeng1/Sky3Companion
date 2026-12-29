@@ -15,7 +15,21 @@ ACTOR = struct.Struct("<I3f")
 END_ACTORS = HEADER.size + ACTOR.size * 128
 END_FLAGS = END_ACTORS + 0x600
 PROGRESS = struct.Struct("<6I16H")
-SIZE = END_FLAGS + PROGRESS.size + 4
+END_PROGRESS = END_FLAGS + PROGRESS.size
+DIALOGUE = struct.Struct("<4I64s2048s")
+RECENT = 4
+END_DIALOGUE = END_PROGRESS + RECENT * DIALOGUE.size
+SIZE = END_DIALOGUE + 8
+SIZES = (SIZE, END_PROGRESS + 4, END_FLAGS + 4)
+
+
+@dataclass(frozen=True)
+class Utterance:
+    serial: int
+    speaker: bytes
+    text: bytes
+    face: int
+    revision: int = 0
 
 
 @dataclass(frozen=True)
@@ -31,6 +45,9 @@ class Frame:
     actors: tuple
     flags: bytes
     progress: tuple = ()
+    dialogue: Utterance | None = None
+    paused: bool = False
+    recent: tuple = ()
 
     @property
     def player(self):
@@ -57,7 +74,7 @@ class Frame:
 
 
 def decode(buf):
-    if len(buf) not in (SIZE, END_FLAGS + 4):
+    if len(buf) not in SIZES:
         return None
     magic, tick, scene, lock, control, restriction, yaw, facing, *ui = HEADER.unpack_from(buf)
     if magic != MAGIC or tick != struct.unpack_from("<I", buf, len(buf) - 4)[0]:
@@ -65,6 +82,16 @@ def decode(buf):
     actors = tuple(ACTOR.iter_unpack(memoryview(buf)[HEADER.size : END_ACTORS]))
     if not all(math.isfinite(n) and abs(n) < 100000 for n in (*actors[0][1:], yaw, facing)):
         return None
+    recent = []
+    paused = False
+    if len(buf) == SIZE:
+        paused = struct.unpack_from("<I", buf, END_DIALOGUE)[0] == 1
+        for serial, n, face, rev, name, text in DIALOGUE.iter_unpack(
+            memoryview(buf)[END_PROGRESS:END_DIALOGUE]
+        ):
+            if serial and rev and 0 < n <= len(text):
+                recent.append(Utterance(serial, name.split(b"\0", 1)[0], text[:n], face, rev))
+        recent.sort(key=lambda msg: msg.revision)
     return Frame(
         tick,
         scene,
@@ -76,7 +103,10 @@ def decode(buf):
         tuple(ui),
         actors,
         buf[END_ACTORS:END_FLAGS],
-        PROGRESS.unpack_from(buf, END_FLAGS) if len(buf) == SIZE else (),
+        PROGRESS.unpack_from(buf, END_FLAGS) if len(buf) >= END_PROGRESS + 4 else (),
+        recent[-1] if recent else None,
+        paused,
+        tuple(recent),
     )
 
 
@@ -96,7 +126,7 @@ def current(path=None):
             st = os.fstat(f.fileno())
             if (
                 st.st_uid != os.getuid()
-                or st.st_size not in (SIZE, END_FLAGS + 4)
+                or st.st_size not in SIZES
                 or not -0.2 <= time.time() - st.st_mtime < 0.6
             ):
                 return None

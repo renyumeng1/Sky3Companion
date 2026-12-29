@@ -65,3 +65,43 @@ class Buttons:
         if key == "M2" and self.aux:
             self.aux = False
             return "aux_up"
+
+
+class ReviewButtons:
+    """Navigation is separate from field shortcuts, including while RB is held."""
+
+    def __init__(self):
+        self.opened = False
+        self.rb = False
+        self.repeat = None
+        self.next = 0.0
+
+    def change(self, key, pressed, now):
+        if key == "RB":
+            self.rb = pressed
+            return
+        if not pressed:
+            if key == self.repeat:
+                self.repeat = None
+            return
+        if key == "up" and self.rb:
+            self.rb = False
+            self.repeat = None
+            self.opened = not self.opened
+            return "open" if self.opened else "close"
+        if not self.opened:
+            return
+        if key == "back":
+            self.opened = self.rb = False
+            self.repeat = None
+            return "close"
+        if key in ("left", "right", "up", "down"):
+            self.repeat = key
+            self.next = now + 0.42
+        if key in ("left", "right", "up", "down", "play", "last"):
+            return key
+
+    def tick(self, now):
+        if self.opened and self.repeat and now >= self.next:
+            self.next = now + (0.18 if self.repeat in ("left", "right") else 0.105)
+            return self.repeat

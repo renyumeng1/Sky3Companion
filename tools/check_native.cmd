@@ -12,3 +12,7 @@ if not exist build mkdir build
 cl /nologo /O2 /W4 /WX /MT /utf-8 /Fo:build\ /Fe:build\test_reserve.exe tests\test_reserve.c
 if errorlevel 1 exit /b 1
 build\test_reserve.exe
+if errorlevel 1 exit /b 1
+cl /nologo /O2 /W4 /WX /MT /utf-8 /Fo:build\ /Fe:build\test_graphics.exe tests\test_graphics.c
+if errorlevel 1 exit /b 1
+build\test_graphics.exe

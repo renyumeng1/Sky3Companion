@@ -18,6 +18,7 @@ EXECUTABLE = {"install.sh", "uninstall.sh", "src/launch"}
 FILES = (
     "README.md",
     "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
     "install.sh",
     "uninstall.sh",
     "src/setup_mod.py",

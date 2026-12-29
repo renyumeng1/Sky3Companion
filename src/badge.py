@@ -17,10 +17,43 @@ gi.require_version("GdkX11", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 from gi.repository import GdkX11 as GdkX11  # register get_xid on the GDK window
 
+from history import Journal, Voices
+from history_ui import Art, draw_review
 from map_ui import _draw_chamfered_bar, _draw_text_centered, draw_map
 from navigation import Navigator
 from overview_ui import draw_overview
-from runtime import ROOT, current
+from records import Records
+from runtime import ROOT, channel_path, current, game_folder
+
+
+class ReviewLease:
+    """Let the game's own message loop resume on close, crash or lost focus."""
+
+    def __init__(self):
+        channel = channel_path()
+        self.path = channel.with_suffix(".review") if channel else None
+        self.fd = None
+        self.next = 0
+
+    def refresh(self, now):
+        if not self.path or now < self.next:
+            return
+        self.next = now + 0.15
+        try:
+            if self.fd is None:
+                self.fd = os.open(
+                    self.path, os.O_CREAT | os.O_WRONLY | os.O_EXCL | os.O_NOFOLLOW, 0o600
+                )
+            os.utime(self.fd)
+        except OSError:
+            self.release()
+
+    def release(self):
+        self.next = 0
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+            self.path.unlink(missing_ok=True)
 
 
 def gear(c, sprite):
@@ -58,6 +91,12 @@ def gear(c, sprite):
 
 class Overlay:
     def __init__(self):
+        self.book = Journal()
+        self.records = Records()
+        self.lease = ReviewLease()
+        self.art = Art(game_folder())
+        self.voices = Voices(game_folder())
+        self.last_command = 0.0
         self.focused = False
         self.fast = False
         self.notice = ""
@@ -111,6 +150,12 @@ class Overlay:
         c.paint()
         c.set_operator(cairo.OPERATOR_OVER)
         c.scale(self.scale, self.scale)
+        if self.book.opened and self.focused:
+            line = self.book.selected
+            draw_review(
+                c, self.height, self.book, self.art, bool(line and self.voices.resolve(line.voice))
+            )
+            return True
         if self.tile:
             c.save()
             if self.large:
@@ -133,6 +178,46 @@ class Overlay:
             )
         return True
 
+    def review(self, action):
+        if action == "close":
+            self.lease.release()
+            self.voices.stop()
+            if self.book.opened:
+                self.book.move("close")
+                self.previous = self.tile = None
+                self.large = self.overview = False
+                self.last_poll = 0
+                self.window.queue_draw()
+            return
+        if not self.focused:
+            return
+        if action == "open":
+            self.until = 0
+            self.notice = ""
+            self.overview = False
+            self.last_command = time.monotonic()
+            self.lease.refresh(self.last_command)
+            self.observe(current())
+        if action == "play":
+            self.voices.play(self.book.selected)
+        else:
+            self.voices.stop()
+            self.book.move(action)
+        self.window.queue_draw()
+
+    def observe(self, frame):
+        previous = self.book.lines
+        self.records.sync(frame, self.book)
+        if frame and frame.dialogue and frame.dialogue != self.book.last:
+            for sample in frame.recent:
+                self.book.observe(sample)
+        if self.book.opened and previous is not self.book.lines:
+            self.window.queue_draw()
+
+    def finish(self):
+        self.lease.release()
+        self.voices.stop()
+
     def command(self, *_):
         data = os.read(sys.stdin.fileno(), 4096)
         if not data:
@@ -144,6 +229,12 @@ class Overlay:
             event = json.loads(line)
             self.focused = bool(event.get("focus", self.focused))
             self.fast = bool(event.get("fast", self.fast))
+            if event.get("review") or not self.focused:
+                self.review(event.get("review") if self.focused else "close")
+            if event.get("alive"):
+                self.last_command = time.monotonic()
+                if len(event) == 3:
+                    continue
             self.radius = event.get("radius", self.radius)
             if event.get("toggle"):
                 self.overview = not self.overview
@@ -161,8 +252,9 @@ class Overlay:
         self.tick()
         return True
 
-    def update_map(self):
-        frame = current() if (self.radius or self.overview) and self.nav else None
+    def update_map(self, frame):
+        if not (self.radius or self.overview) or not self.nav:
+            frame = None
         key = None
         if frame and frame.field:
             key = (
@@ -206,16 +298,28 @@ class Overlay:
 
     def tick(self):
         if not self.focused:
+            self.observe(current())
             if self.window.get_visible() and time.monotonic() >= self.hide_after:
                 self.window.hide()
             return True
         now = time.monotonic()
+        frame = current()
+        self.observe(frame)
+        if self.book.opened:
+            if now - self.last_command > 1.4:
+                self.review("close")
+            else:
+                self.lease.refresh(now)
+                if not self.window.get_visible():
+                    self.window.show_all()
+                    self.window.queue_draw()
+                return True
         if self.notice and now >= self.until:
             self.notice = ""
             self.window.queue_draw()
         if now - self.last_poll >= (0.115 if self.overview else 0.065):
             self.last_poll = now
-            self.update_map()
+            self.update_map(frame)
         if self.fast:
             x = 1610
             self.window.queue_draw_area(
@@ -231,4 +335,7 @@ class Overlay:
 
 if __name__ == "__main__":
     app = Overlay()
-    Gtk.main()
+    try:
+        Gtk.main()
+    finally:
+        app.finish()

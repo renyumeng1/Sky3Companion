@@ -14,6 +14,8 @@ typedef struct {
     float x, y, z;
 } Marker;
 
+#include "dialogue.h"
+
 typedef struct {
     uint32_t signature, tick, scene, lock, control, menu;
     float yaw, direction;
@@ -21,6 +23,8 @@ typedef struct {
     Marker actors[128];
     uint8_t flags[0x600];
     Progress progress;
+    Dialogue recent[PRINTED];
+    uint32_t paused;
     uint32_t end;
 } Frame;
 
@@ -34,7 +38,7 @@ static const uint32_t panel[] = {
     0x86313c, 0x86311c, 0x863118, 0x8f2014,   // page, cursor, selection, preview
     0x87b92c, 0x87b8fc, 0x87b8f8, 0x8f2044,   // question and preview panels
     0x992030, 0x887cc0, 0x8ded88, 0x8dee5c,   // field transition and HUD
-    0x9b9d0c, 0x992000, 0x8d8bb8, 0x863148    // event, fade, menu and last slot
+    0x9b9d0c, 0x992000, 0x2eadca4, 0x863148   // event, fade, saved play time and last slot
 };
 
 static GrowthBook growth;
@@ -61,6 +65,8 @@ static BOOL load_growth(void) {
     CloseHandle(file);
     return valid;
 }
+
+#include "graphics.h"
 
 static DWORD pane(unsigned i) {
     return *(const volatile DWORD *)(base + (panel[i] - 0x400000));
@@ -97,6 +103,7 @@ static void CALLBACK on_field(HWND hwnd, UINT message, UINT_PTR timer, DWORD now
     (void)hwnd; (void)message; (void)timer; (void)now;
     if (busy || !InterlockedCompareExchange(&ready, 0, 0)) return;
     busy = 1;
+    render_attach();
     if (!p.status) p.seen = growth.seen;
     p.status = 1;
     if (!exploring(live)) {
@@ -149,10 +156,55 @@ report:
     busy = 0;
 }
 
+// A fresh, empty marker is maintained by the visible review window. The
+// timestamp expires on its own if either helper stops responding. No player
+// input, offsets or game commands are accepted through this file.
+static WCHAR review_path[MAX_PATH];
+static volatile LONG review_until, in_review;
+
+static void watch_review(void) {
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    FILETIME now;
+    ULARGE_INTEGER written, clock;
+    if (GetFileAttributesExW(review_path, GetFileExInfoStandard, &data) &&
+        !(data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        !data.nFileSizeHigh && !data.nFileSizeLow) {
+        GetSystemTimeAsFileTime(&now);
+        clock.LowPart = now.dwLowDateTime;
+        clock.HighPart = now.dwHighDateTime;
+        written.LowPart = data.ftLastWriteTime.dwLowDateTime;
+        written.HighPart = data.ftLastWriteTime.dwHighDateTime;
+        if (clock.QuadPart >= written.QuadPart &&
+            clock.QuadPart - written.QuadPart < 9000000ULL) {
+            InterlockedExchange(&review_until, (LONG)(GetTickCount() + 1000));
+            return;
+        }
+    }
+    InterlockedExchange(&review_until, 0);
+}
+
+// Use the game's existing message loop. The publisher keeps running and
+// the game resumes even if the publisher stalls or the UI goes away.
+static void CALLBACK on_review(HWND hwnd, UINT message, UINT_PTR timer, DWORD now) {
+    (void)hwnd; (void)message; (void)timer; (void)now;
+    for (;;) {
+        DWORD until = (DWORD)InterlockedCompareExchange(&review_until, 0, 0);
+        if (!until || (LONG)(until - GetTickCount()) <= 0) break;
+        InterlockedExchange(&in_review, 1);
+        Sleep(8);
+    }
+    InterlockedExchange(&in_review, 0);
+}
+
+static Conversation conversation;
+
 static void snapshot(void) {
     const volatile uint8_t *live = base + 0x2aadc90;
     const volatile uint8_t *player = live + 0x962c;
     unsigned i;
+    sample_printers(base, &conversation);
+    memcpy(frame.recent, conversation.recent, sizeof(frame.recent));
+    frame.paused = (uint32_t)InterlockedCompareExchange(&in_review, 0, 0);
     frame.signature = 0x33434b53;
     frame.tick = frame.end = GetTickCount();
     frame.scene = *(const volatile DWORD *)(live + 0x26bf4);
@@ -202,11 +254,14 @@ static DWORD WINAPI publish(void *unused) {
                        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (file == INVALID_HANDLE_VALUE) return 0;
     lstrcpyW(channel, path);
+    lstrcpyW(review_path, path);
+    lstrcatW(review_path, L".review");
     for (;;) {
         if (attempts < 240 && !(attempts++ % 12) && load_growth()) {
             attempts = 240;
             InterlockedExchange(&ready, 1);
         }
+        watch_review();
         snapshot();
         if (SetFilePointer(file, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER ||
             !WriteFile(file, &frame, sizeof(frame), &written, NULL) || written != sizeof(frame))
@@ -235,5 +290,6 @@ __declspec(dllexport) void __cdecl lb_init(void) {
     if (thread) {
         CloseHandle(thread);
         SetTimer(NULL, 0, 220, on_field);
+        SetTimer(NULL, 0, 20, on_review);
     }
 }
