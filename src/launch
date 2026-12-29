@@ -1,0 +1,8 @@
+#!/bin/sh
+[ "$1" != "--" ] || shift
+if [ "$SteamAppId" = 436670 ] || [ "$SteamGameId" = 436670 ]; then
+    here="$HOME/.local/state/claw-a8/sky3"
+    env -u LD_PRELOAD -u LD_LIBRARY_PATH systemd-run --user --unit=sky3-live --collect -p "StandardOutput=truncate:$here/status.log" -p StandardError=inherit /usr/bin/python3 -u "$here/turbo.py"
+    env -u LD_PRELOAD -u LD_LIBRARY_PATH systemd-run --user --unit=sky3-reserve --collect /usr/bin/python3 -B "$here/reserve.py"
+fi
+exec "$@"
