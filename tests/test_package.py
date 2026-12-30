@@ -42,5 +42,6 @@ class Distribution(unittest.TestCase):
                 p.suffix in {".jpg", ".png"} for p in (release.ROOT / "docs/screenshots").iterdir()
             ),
         )
-        self.assertIn(b"/v0.3.0/docs/screenshots/pc-overview.png", tagged)
-        self.assertIn(b"/v0.2.0/docs/screenshots/field.jpg", tagged)
+        self.assertEqual(release.windows.VERSION, release.setup.VERSION)
+        for image in ("pc-overview.png", "pc-battle-story.png", "pc-battle-skip.png", "field.jpg"):
+            self.assertIn(f"/v{release.setup.VERSION}/docs/screenshots/{image}".encode(), tagged)

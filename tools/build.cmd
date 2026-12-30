@@ -11,10 +11,16 @@ if /I not "%VSCMD_ARG_TGT_ARCH%"=="x86" exit /b 2
 if not exist build mkdir build
 if not defined SKY3_FXC set "SKY3_FXC=%WindowsSdkDir%bin\%WindowsSDKVersion%x64\fxc.exe"
 if not exist "%SKY3_FXC%" set "SKY3_FXC=fxc.exe"
-for %%S in (scene surface atlas feature detail) do (
+for %%S in (scene surface atlas feature detail world actor) do (
     "%SKY3_FXC%" /nologo /O3 /WX /T ps_3_0 /E main /Vn s3_%%S_ps /Fh build\%%S_ps.h native\%%S.hlsl
     if errorlevel 1 exit /b 1
 )
+for %%S in (1 2 3) do (
+    "%SKY3_FXC%" /nologo /O3 /WX /T ps_3_0 /E main /D S3_ART=%%S /Vn s3_relief%%S_ps /Fh build\relief%%S_ps.h native\relief.hlsl
+    if errorlevel 1 exit /b 1
+)
+"%SKY3_FXC%" /nologo /O3 /WX /T vs_2_0 /E main /Vn s3_project_vs /Fh build\project_vs.h native\project.hlsl
+if errorlevel 1 exit /b 1
 set "OUT=build"
 set "PCFLAGS="
 set "PCLIBS="

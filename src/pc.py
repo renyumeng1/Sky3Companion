@@ -10,13 +10,13 @@ from pathlib import Path
 
 from accounts import save_folder
 from history import Journal
-from pc_bridge import BUSY, FOCUS, KEYBOARD, REVIEW, TURBO, VIDEO, Channel
+from pc_bridge import BATTLE, BUSY, FOCUS, KEYBOARD, REVIEW, TURBO, VIDEO, Channel
 from pc_controls import Controls
 from pc_hud import Hud
 from quick import Shortcut, Slot, Stop
 from records import Records
 from reserve import CatchUp
-from runtime import ROOT
+from runtime import B_CANCELLED, ROOT
 
 LOG = logging.getLogger("sky3")
 
@@ -86,6 +86,7 @@ class Companion:
         self.snapshot = None
         self.last_stamp = None
         self.next_health = 0
+        self.battle = 0
         LOG.info("Windows companion started, save folder detected=%s", bool(folder))
 
     def action(self, command, frame):
@@ -95,6 +96,13 @@ class Companion:
                 hud.notify("请在游戏设置中开启键盘 DirectInput")
                 return
             hud.fast = not hud.fast
+        elif command == "battle":
+            if frame.can_skip:
+                if not self.ch.get(12) & KEYBOARD:
+                    hud.notify("请在游戏设置中开启键盘 DirectInput")
+                    return
+                self.ch.put(BATTLE, frame.tick)
+            hud.notify(frame.battle_hint)
         elif command == "zoom":
             choices = (18, 26, 12, 0)
             hud.radius = choices[(choices.index(hud.radius) + 1) % len(choices)]
@@ -176,6 +184,10 @@ class Companion:
                 self.blur()
             return
         self.focused = True
+        if self.battle != frame.battle:
+            self.battle = frame.battle
+            if self.battle == B_CANCELLED and not book.opened:
+                hud.notify(frame.battle_hint)
         command = self.controls.tick(ch.get(28), now, book.opened, bool(self.menu.thread))
         if command:
             self.action(command, frame)

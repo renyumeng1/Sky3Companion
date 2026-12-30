@@ -7,6 +7,9 @@
 #include "../build/atlas_ps.h"
 #include "../build/feature_ps.h"
 #include "../build/detail_ps.h"
+#include "../build/relief1_ps.h"
+#include "../build/relief2_ps.h"
+#include "../build/relief3_ps.h"
 
 enum {
     ATLAS_COUNT = 128,
@@ -27,11 +30,17 @@ typedef struct {
 static Atlas atlases[ATLAS_COUNT];
 static unsigned atlas_bytes, atlas_frame = 1;
 static IDirect3DPixelShader9 *atlas_shader, *feature_shader, *detail_shader;
+static IDirect3DPixelShader9 *relief_shader[3];
+static IDirect3DTexture9 *drawing_layers[2];
 static IDirect3DTexture9 *layers[2];
 static unsigned layer_w, layer_h, reconstruction = 2;
 
 static void drop_layer_buffers(void) {
     unsigned i;
+    for (i=0; i<ARRAYSIZE(drawing_layers); ++i) {
+        if (drawing_layers[i]) IDirect3DTexture9_Release(drawing_layers[i]);
+        drawing_layers[i]=NULL;
+    }
     for (i = 0; i < ARRAYSIZE(layers); ++i) {
         if (layers[i]) IDirect3DTexture9_Release(layers[i]);
         layers[i] = NULL;
@@ -54,6 +63,8 @@ static void release_atlases(void) {
 }
 
 static HRESULT WINAPI reset_graphics(SkyDevice *d, D3DPRESENT_PARAMETERS *p) {
+    immediate_poses = 0;
+    world_reset();
 #ifdef SKY3_WINDOWS
     pc_reset();
 #endif
@@ -217,8 +228,26 @@ static int draw_layer(SkyDevice *d, IDirect3DTexture9 *input, IDirect3DTexture9 
            SUCCEEDED(device_api->DrawPrimitiveUP(d, D3DPT_TRIANGLESTRIP, 2, rect, sizeof(rect[0])));
 }
 
-static int bake(SkyDevice *d, Atlas *a, IDirect3DTexture9 *out) {
-    float params[] = {1.f/a->width, 1.f/a->height, strengths[a->mode]*0.01f, 0.f};
+// Select by the pixels just compared, never by a reused D3D object address.
+// Variants share the same UV layout even when their material colours differ.
+static unsigned art_layout(const Atlas *a) {
+    if (reconstruction!=3 || a->mode || a->width!=256 || a->height!=256 ||
+        a->pitch!=1024 || !a->samples || !a->mips) return 0;
+    switch(art_key(a->samples,a->pitch*a->height)) {
+        case 0x9892c7e7u:return 11; // deck strip
+        case 0xf747983fu:return 12; // four-way junction
+        case 0xd8be30d2u:return 13; // wall steel and raised treads
+        case 0xcd0c1fe0u:return 14; // fittings
+        case 0x47b8947du:return 21; // shared crates and barrels
+        case 0xe8707b74u:return 31; // brass cabin
+        case 0x9aac2dfbu:return 32; // blue cabin
+        default:return 0;
+    }
+}
+
+static int bake(SkyDevice *d, Atlas *a, IDirect3DTexture9 *out, unsigned factor, unsigned layout) {
+    float params[] = {1.f/a->width, 1.f/a->height, strengths[a->mode]*0.01f,
+                      reconstruction==3 ? 1.f : 0.f};
     static const float zero[36][4] = {0};
     int cnn = reconstruction == 2 && (!a->mode || a->width <= 256) &&
               a->width * a->height <= 512 * 512 && feature_shader && detail_shader &&
@@ -242,8 +271,19 @@ static int bake(SkyDevice *d, Atlas *a, IDirect3DTexture9 *out) {
             previous = layers[i&1];
         }
     }
+    if (layout && relief_shader[layout/10-1]) {
+        IDirect3DTexture9 **layer=&drawing_layers[factor==4];
+        unsigned side=256*factor;
+        float stroke[]={ (float)(layout%10),sat(params[2]*.68f),1.f/factor,0.f };
+        if (!*layer && FAILED(device_api->CreateTexture(d,side,side,1,D3DUSAGE_RENDERTARGET,
+                 D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,layer,NULL))) *layer=NULL;
+        if (*layer && draw_layer(d,a->source,NULL,*layer,atlas_shader,side,side) &&
+            SUCCEEDED(device_api->SetPixelShaderConstantF(d,0,stroke,1)) &&
+            draw_layer(d,*layer,NULL,out,relief_shader[layout/10-1],side,side)) return 1;
+        if (FAILED(device_api->SetPixelShaderConstantF(d,0,params,1)))return 0;
+    }
     return draw_layer(d, a->source, cnn ? previous : NULL, out,
-                      cnn ? detail_shader : atlas_shader, 2 * a->width, 2 * a->height);
+                      cnn ? detail_shader : atlas_shader, factor * a->width, factor * a->height);
 }
 
 static int setup_bake(SkyDevice *d) {
@@ -296,15 +336,27 @@ static void bake_batch(SkyDevice *d, Atlas **jobs, unsigned count) {
         for (i = 0; i < count; ++i) {
             Atlas *a = jobs[i];
             IDirect3DTexture9 *dst = NULL;
+            unsigned layout=art_layout(a);
+            unsigned factor=2, old_cost=a->cost;
+            unsigned cost=(a->width*(a->mips?22:16)+a->pitch*3)*a->height;
+            if (layout || (reconstruction==3 && a->mode && a->width<=256 && a->height<=256)) {
+                unsigned high=(a->width*(a->mips?86:64)+a->pitch*3)*a->height;
+                if(atlas_bytes-old_cost+high<=ATLAS_BYTES) {
+                    factor=4;
+                    cost=high;
+                }
+            }
             DWORD usage = D3DUSAGE_RENDERTARGET | (a->mips ? D3DUSAGE_AUTOGENMIPMAP : 0);
-            status = device_api->CreateTexture(d, a->width * 2, a->height * 2, a->mips ? 0 : 1,
+            status = device_api->CreateTexture(d, a->width * factor, a->height * factor, a->mips ? 0 : 1,
                            usage, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &dst, NULL);
-            if (status != D3D_OK || !dst || !bake(d, a, dst)) {
+            if (status != D3D_OK || !dst || !bake(d, a, dst, factor, layout)) {
                 if (dst) IDirect3DTexture9_Release(dst);
                 a->failed = 1;
                 continue;
             }
             a->enhanced = dst;
+            atlas_bytes=atlas_bytes-old_cost+cost;
+            a->cost=cost;
         }
     }
     device_api->SetRenderTarget(d, 0, rt);
@@ -320,9 +372,13 @@ done:
     IDirect3DSurface9_Release(rt);
 }
 
+#include "world_aa.h"
+
 static HRESULT WINAPI end_graphics(SkyDevice *d) {
     Atlas *jobs[2];
     unsigned i, count = 0, pixels = 0;
+    if (d == active_device) immediate_poses = 0;
+    world_finish(d);
     if (atlas_bytes && d == active_device) {
         for (i = 0; i < ATLAS_COUNT; ++i) {
             Atlas *a = atlases + i;

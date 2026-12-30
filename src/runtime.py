@@ -22,6 +22,20 @@ END_DIALOGUE = END_PROGRESS + RECENT * DIALOGUE.size
 SIZE = END_DIALOGUE + 8
 SIZES = (SIZE, END_PROGRESS + 4, END_FLAGS + 4)
 
+# Same states as native/battle.h. Only accepted for an ordinary encounter.
+B_WAIT, B_READY, B_CANCELLED = 3, 4, 8
+BATTLE_HINTS = (
+    "请在普通遇敌时使用",
+    "剧情或特殊战斗，保留对白",
+    "正在对话，已取消跳过",
+    "等我方行动后跳过战斗",
+    "正在跳过战斗",
+    "请先返回战斗指令菜单",
+    "战斗正在结束",
+    "正在跳过战斗",
+    "已停止跳过，请重新按键",
+)
+
 
 @dataclass(frozen=True)
 class Utterance:
@@ -48,6 +62,15 @@ class Frame:
     dialogue: Utterance | None = None
     paused: bool = False
     recent: tuple = ()
+    battle: int = 0
+
+    @property
+    def can_skip(self):
+        return not self.paused and self.battle in (B_WAIT, B_READY)
+
+    @property
+    def battle_hint(self):
+        return BATTLE_HINTS[self.battle] if 0 <= self.battle < len(BATTLE_HINTS) else "请手动战斗"
 
     @property
     def player(self):
@@ -62,7 +85,7 @@ class Frame:
     def field(self):
         return (
             self.scene >> 16 == 0x21
-            and self.control & 0x80A0 == 0x8000
+            and self.control & 0x480A0 == 0x8000
             and not self.ui[1]
             and not self.ui[4]
             and not self.ui[7]
@@ -83,9 +106,9 @@ def decode(buf):
     if not all(math.isfinite(n) and abs(n) < 100000 for n in (*actors[0][1:], yaw, facing)):
         return None
     recent = []
-    paused = False
+    status = 0
     if len(buf) == SIZE:
-        paused = struct.unpack_from("<I", buf, END_DIALOGUE)[0] == 1
+        status = struct.unpack_from("<I", buf, END_DIALOGUE)[0]
         for serial, n, face, rev, name, text in DIALOGUE.iter_unpack(
             memoryview(buf)[END_PROGRESS:END_DIALOGUE]
         ):
@@ -105,8 +128,9 @@ def decode(buf):
         buf[END_ACTORS:END_FLAGS],
         PROGRESS.unpack_from(buf, END_FLAGS) if len(buf) >= END_PROGRESS + 4 else (),
         recent[-1] if recent else None,
-        paused,
+        bool(status & 1),
         tuple(recent),
+        status >> 8 if control & 0x40000 else 0,
     )
 
 
@@ -115,6 +139,23 @@ def channel_path():
     if not re.fullmatch("[A-Za-z0-9]{12}", name):
         return None
     return Path("/dev/shm") / ("sky3-" + name)
+
+
+def request_battle(frame):
+    """One fresh edge for this SteamOS launch. The plugin rechecks every condition."""
+    if not frame.can_skip:
+        return frame.battle_hint
+    path = channel_path()
+    if path:
+        try:
+            marker = path.with_suffix(".battle")
+            marker.unlink(missing_ok=True)
+            fd = os.open(marker, os.O_CREAT | os.O_WRONLY | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+            return frame.battle_hint
+        except OSError:
+            pass
+    return "未收到跳过请求，请再试一次"
 
 
 def current(path=None):

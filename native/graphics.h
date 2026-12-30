@@ -18,6 +18,10 @@ static struct {
 static WCHAR preferences[MAX_PATH];
 static IDirect3DPixelShader9 *materials[2];
 static unsigned strengths[2] = {100,85};
+#include "../build/actor_ps.h"
+static IDirect3DPixelShader9 *actor_shader;
+static unsigned actor_detail=100;
+static void world_reset(void);
 #ifdef SKY3_WINDOWS
 static void pc_reset(void);
 #endif
@@ -47,8 +51,12 @@ static void configure_graphics(void) {
     strengths[1] = GetPrivateProfileIntW(L"Graphics",L"Interface",85,preferences);
     if (strengths[0]>140) strengths[0] = 140;
     if (strengths[1]>100) strengths[1] = 100;
-    method = GetPrivateProfileIntW(L"Graphics", L"Reconstruction", 2, preferences);
-    if (method > 2) method = 2;
+    method = GetPrivateProfileIntW(L"Graphics", L"Reconstruction", 3, preferences);
+    actor_detail = GetPrivateProfileIntW(L"Graphics",L"CharacterDetail",100,preferences);
+    if (actor_detail > 140) actor_detail = 140;
+    world_scale = GetPrivateProfileIntW(L"Graphics",L"WorldScale",
+                                       WORLD_SCALE_DEFAULT,preferences)==2 ? 2:1;
+    if (method > 3) method = 2;
     if (scenery != strengths[0] || ui != strengths[1] || reconstruction != method) {
         reconstruction = method;
         release_atlases();
@@ -56,7 +64,8 @@ static void configure_graphics(void) {
     if (value > 160) value = 160;
     multiplier = GetPrivateProfileIntW(L"Graphics", L"Scale", 4, preferences);
     if (multiplier != 2) multiplier = 4;
-    if (intensity != value || scale != multiplier) {
+    if (intensity != value || scale != multiplier || contour_actors != (unsigned)(method == 3)) {
+        contour_actors = method == 3;
         scale = multiplier;
         intensity = value;
         ++generation;
@@ -130,6 +139,9 @@ static void material(SkyDevice *d, unsigned mode, Material *saved) {
     // own filtering, lighting, fog and blend. Never sharpen a baked map twice.
     simple = mode && !fog && modulate(d);
     if (!mode || (!simple && desc.Format != D3DFMT_A8R8G8B8) ||
+        (reconstruction == 3 && desc.Width >= 64 && desc.Height >= 64 &&
+         desc.Width <= 512 && desc.Height <= 512 &&
+         !(desc.Format == D3DFMT_A4R4G4B4 && desc.Width == 256 && desc.Height == 256)) ||
         (desc.Format == D3DFMT_A1R5G5B5 && desc.Width == 256 && desc.Height == 256))
         hd = atlas_lookup(d, (IDirect3DTexture9 *)texture, &desc, mode);
     if (hd && SUCCEEDED(device_api->SetTexture(d, 0, (IDirect3DBaseTexture9 *)hd))) {
@@ -168,14 +180,20 @@ static void restore_material(SkyDevice *d, Material *saved) {
 static HRESULT WINAPI scene_draw(SkyDevice *d,D3DPRIMITIVETYPE t, INT b,UINT i,
                                  UINT v,UINT j,UINT n) {
     Material saved = {0};
+    float old[4];
+    int projected;
+    world_pass(d,0);
+    projected=world_mesh(d,old);
     material(d, 0, &saved);
     HRESULT hr = device_api->DrawIndexedPrimitive(d,t,b,i,v,j,n);
     restore_material(d, &saved);
+    if(projected)world_mesh_restore(d,old);
     return hr;
 }
 
 static HRESULT WINAPI overlay_draw(SkyDevice *d,D3DPRIMITIVETYPE t,UINT n,const void *v,UINT z) {
     Material saved = {0};
+    world_pass(d,1);
     material(d, 1, &saved);
     HRESULT hr = device_api->DrawPrimitiveUP(d,t,n,v,z);
     restore_material(d, &saved);
@@ -185,10 +203,59 @@ static HRESULT WINAPI overlay_draw(SkyDevice *d,D3DPRIMITIVETYPE t,UINT n,const 
 static HRESULT WINAPI indexed_draw(SkyDevice *d,D3DPRIMITIVETYPE t,UINT m,UINT k,UINT n,
                                    const void *i,D3DFORMAT f,const void *v,UINT z) {
     Material saved = {0};
+    world_pass(d,1);
     material(d, 1, &saved);
     HRESULT hr = device_api->DrawIndexedPrimitiveUP(d,t,m,k,n,i,f,v,z);
     restore_material(d, &saved);
     return hr;
+}
+
+// Only the original billboard shader and a single modulated A4R4G4B4 texture
+// qualify. The existing pose path handles other materials, fog and old GPUs.
+typedef struct {
+    float constants[4];
+    DWORD min_filter, mag_filter;
+} ActorState;
+
+static void actor_end(SkyDevice *d,const ActorState *s) {
+    device_api->SetPixelShader(d,NULL);
+    device_api->SetPixelShaderConstantF(d,0,s->constants,1);
+    device_api->SetSamplerState(d,0,D3DSAMP_MINFILTER,s->min_filter);
+    device_api->SetSamplerState(d,0,D3DSAMP_MAGFILTER,s->mag_filter);
+}
+
+static int actor_begin(SkyDevice *d,IDirect3DTexture9 *tex,ActorState *s) {
+    IDirect3DPixelShader9 *ps=NULL;
+    D3DSURFACE_DESC desc;
+    DWORD fog, spec;
+    float params[4];
+    if(d!=active_device || !actor_detail || reconstruction!=3 || !actor_shader ||
+       !intensity || scale!=4 ||
+       FAILED(IDirect3DTexture9_GetLevelDesc(tex,0,&desc)) ||
+       desc.Width!=S3_SIDE || desc.Height!=S3_SIDE || desc.Format!=D3DFMT_A4R4G4B4 ||
+       desc.Pool!=D3DPOOL_MANAGED || desc.Usage || IDirect3DTexture9_GetLevelCount(tex)!=1 ||
+       FAILED(device_api->GetPixelShader(d,&ps)))return 0;
+    if(ps) {
+        IDirect3DPixelShader9_Release(ps);
+        return 0;
+    }
+    if(FAILED(device_api->GetRenderState(d,D3DRS_FOGENABLE,&fog)) || fog || !modulate(d) ||
+       FAILED(device_api->GetRenderState(d,D3DRS_SPECULARENABLE,&spec)) ||
+       FAILED(device_api->GetPixelShaderConstantF(d,0,s->constants,1)) ||
+       FAILED(device_api->GetSamplerState(d,0,D3DSAMP_MINFILTER,&s->min_filter)) ||
+       FAILED(device_api->GetSamplerState(d,0,D3DSAMP_MAGFILTER,&s->mag_filter)))return 0;
+    params[0]=1.f/S3_SIDE;
+    params[1]=cel_min(1.4f,(float)(actor_detail*intensity)*.0001f);
+    params[2]=sat(params[1]);
+    params[3]=spec?1.f:0.f;
+    if(FAILED(device_api->SetSamplerState(d,0,D3DSAMP_MINFILTER,D3DTEXF_POINT)) ||
+       FAILED(device_api->SetSamplerState(d,0,D3DSAMP_MAGFILTER,D3DTEXF_POINT)) ||
+       FAILED(device_api->SetPixelShaderConstantF(d,0,params,1)) ||
+       FAILED(device_api->SetPixelShader(d,actor_shader))) {
+        actor_end(d,s);
+        return 0;
+    }
+    return 1;
 }
 
 static HRESULT WINAPI character_draw(SkyDevice *d, D3DPRIMITIVETYPE primitive,
@@ -197,9 +264,19 @@ static HRESULT WINAPI character_draw(SkyDevice *d, D3DPRIMITIVETYPE primitive,
     IDirect3DTexture9 *hd = NULL;
     HRESULT hr;
     Material saved = {0};
+    ActorState state;
+    world_pass(d,0);
     if (intensity && d == active_device && primitive == D3DPT_TRIANGLESTRIP &&
         count == 2 && actor_pass(d) && SUCCEEDED(device_api->GetTexture(d, 0, &original)) &&
         original && IDirect3DBaseTexture9_GetType(original) == D3DRTYPE_TEXTURE) {
+        if(actor_begin(d,(IDirect3DTexture9 *)original,&state)) {
+            hr=device_api->DrawPrimitive(d,primitive,first,count);
+            actor_end(d,&state);
+            if(SUCCEEDED(hr)) {
+                IDirect3DBaseTexture9_Release(original);
+                return hr;
+            }
+        }
         hd = replacement(d, (IDirect3DTexture9 *)original);
     }
     if (hd && FAILED(device_api->SetTexture(d, 0, (IDirect3DBaseTexture9 *)hd))) hd = NULL;
@@ -248,6 +325,7 @@ static void pc_bind_device(SkyDevice *d) {
 #define PC_BIND(method) InterlockedExchangePointer((void *volatile *)&table->method, \
                                                   (void *)local_api.methods.method)
     PC_BIND(Reset);
+    PC_BIND(Clear);
     PC_BIND(Present);
     PC_BIND(EndScene);
     PC_BIND(DrawPrimitive);
@@ -290,16 +368,22 @@ static void render_attach(void) {
     memcpy(&local_api, (const uint8_t *)device_api - sizeof(local_api.rtti), sizeof(local_api));
     if (!start_filter()) return;
     if (caps.PixelShaderVersion >= D3DPS_VERSION(3,0)) {
+        world_init(d);
+        device_api->CreatePixelShader(d,(const DWORD *)s3_actor_ps,&actor_shader);
         device_api->CreatePixelShader(d,(const DWORD *)s3_scene_ps,&materials[0]);
         device_api->CreatePixelShader(d,(const DWORD *)s3_surface_ps,&materials[1]);
         device_api->CreatePixelShader(d,(const DWORD *)s3_atlas_ps,&atlas_shader);
         device_api->CreatePixelShader(d,(const DWORD *)s3_feature_ps,&feature_shader);
         device_api->CreatePixelShader(d,(const DWORD *)s3_detail_ps,&detail_shader);
+        device_api->CreatePixelShader(d,(const DWORD *)s3_relief1_ps,&relief_shader[0]);
+        device_api->CreatePixelShader(d,(const DWORD *)s3_relief2_ps,&relief_shader[1]);
+        device_api->CreatePixelShader(d,(const DWORD *)s3_relief3_ps,&relief_shader[2]);
     }
     local_api.methods.Reset = reset_graphics;
 #ifdef SKY3_WINDOWS
     local_api.methods.Present = pc_present;
 #endif
+    local_api.methods.Clear = world_clear;
     local_api.methods.EndScene = end_graphics;
     local_api.methods.DrawPrimitive = character_draw;
     local_api.methods.DrawIndexedPrimitive = scene_draw;

@@ -14,9 +14,9 @@ from art import change_tiles
 from install import fingerprint, paths, regular, replace
 from map_index import write_index
 from npc import prepare_scenes
-from setup_mod import PLUGIN, validate_game
+from setup_mod import PLUGIN, VERSION, validate_game
 
-VERSION = "0.3.0"
+PREVIOUS = "0.3.0"
 APP = "data/Sky3Companion"
 DLL = "data/plugins/" + PLUGIN
 BACKUP = ".sky3companion-pc"
@@ -168,18 +168,23 @@ def allowed(rel):
     )
 
 
-def prepare(game, source=ROOT):
-    validate_game(game)
-    if (game / ".sky3companion" / "archive.json").exists():
-        raise ValueError("检测到另一套场景补丁，请先用原安装器还原。")
+def runtime_files(source):
     files = {APP + "/" + name: data_at(checked(source, name)) for name in FILES}
-    plugin = data_at(source / PLUGIN)
+    plugin = data_at(checked(source, PLUGIN))
     if (
         not plugin.startswith(b"MZ")
         or b"lb_init\0" not in plugin
         or "Sky3Companion-".encode("utf-16le") not in plugin
     ):
         raise ValueError("缺少 Windows 版游戏插件")
+    return files, plugin
+
+
+def prepare(game, source=ROOT):
+    validate_game(game)
+    if (game / ".sky3companion" / "archive.json").exists():
+        raise ValueError("检测到另一套场景补丁，请先用原安装器还原。")
+    files, plugin = runtime_files(source)
     index21, data21 = (p.read_bytes() for p in paths(game, "21"))
     overrides = {}
     for entry in entries(index21):
@@ -223,9 +228,9 @@ def inspect(game, *, partial=False):
     backup = checked(game, BACKUP)
     meta = json.loads(data_at(checked(backup, MANIFEST), 200000))
     table = meta.get("files", {})
-    if meta.get("version") != VERSION or meta.get("game") != str(game) or DLL not in table:
+    if meta.get("version") not in (PREVIOUS, VERSION) or meta.get("game") != str(game):
         raise ValueError("安装记录与当前游戏不匹配")
-    if not isinstance(table, dict) or len({k.lower() for k in table}) != len(table):
+    if not isinstance(table, dict) or DLL not in table or len({k.lower() for k in table}) != len(table):
         raise ValueError("安装记录异常")
     rows = []
     for rel, hashes in table.items():
@@ -290,11 +295,57 @@ def uninstall(game):
     return "已还原游戏文件。存档和对话回顾均已保留。"
 
 
+def upgrade(game, source, meta, check):
+    # The scenario and atlas formats are identical. Keep the original backup
+    # and the user's patched scenes. Never wrap the same talk routine twice.
+    validate_game(game)
+    files, plugin = runtime_files(source)
+    files[DLL] = plugin
+    manifest = checked(game, BACKUP + "/" + MANIFEST)
+    record = data_at(manifest, 200000)
+    if json.loads(record) != meta:
+        raise ValueError("安装记录刚刚发生变化，请重新运行安装程序。")
+    table = meta["files"]
+    required = {*files, APP + "/atlas.json"}
+    if not required <= table.keys() or any(table[rel][0] is not None for rel in required):
+        raise ValueError("旧版安装记录不完整，已保留原文件。")
+    changes = []
+    for rel, data in files.items():
+        path = checked(game, rel)
+        old = data_at(path)
+        if fingerprint(old) != table[rel][1]:
+            raise ValueError(f"游戏文件刚刚发生变化，已停止升级 {rel}")
+        if old != data:
+            changes.append((path, old, data))
+            table[rel][1] = fingerprint(data)
+    if check:
+        return f"校验通过，可从 {PREVIOUS} 升级到 {VERSION}。"
+    meta["version"] = VERSION
+    changes.append((manifest, record, json.dumps(meta, indent=2).encode()))
+    require_closed()
+    applied = []
+    try:
+        for path, before, after in changes:
+            if data_at(path) != before:
+                raise ValueError(f"升级时文件发生变化，已保留 {path.name}")
+            replace(path, after)
+            applied.append((path, before, after))
+        inspect(game)
+    except BaseException:
+        for path, before, after in reversed(applied):
+            if data_at(path) == after:
+                replace(path, before)
+        raise
+    return f"已升级到 {VERSION}。原有存档、回顾和设置均已保留。"
+
+
 def deploy(game, source=ROOT, check=False):
     require_closed()
     backup = checked(game, BACKUP)
     if backup.exists():
         meta, _ = inspect(game)
+        if meta["version"] == PREVIOUS:
+            return upgrade(game, source, meta, check)
         return f"已安装，文件校验通过。{meta['counts']['scenes']} 个场景。"
     files, counts = prepare(game, source)
     table, originals, made = {}, {}, set()

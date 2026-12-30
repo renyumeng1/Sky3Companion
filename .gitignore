@@ -22,6 +22,7 @@ game.path
 installation.json
 seen-*
 *.log
+*.dxvk-cache
 /dev/
 /build/
 /dist/

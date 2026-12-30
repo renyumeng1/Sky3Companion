@@ -45,11 +45,22 @@ static void print_line(Conversation *log, Dialogue *old, const uint8_t *text,
     log->recent[old->revision % PRINTED] = *old;
 }
 
+static const uint32_t buffers[] = {
+    0x321f41c, 0x323bd4c, 0x324278c, 0x32491c0, 0x324fbf4, 0x3256628,
+    0x325d05c, 0x3263a90, 0x326a4c4, 0x3270ef8
+};
+
+static int dialogue_active(const uint8_t *host) {
+    unsigned i;
+    for (i = 0; i < ARRAYSIZE(buffers); ++i) {
+        const uint8_t *text = host + (buffers[i] - 0x400000);
+        DWORD n = *(const volatile DWORD *)(text - 0x48) - (DWORD)(uintptr_t)text;
+        if (n && n <= sizeof(((Dialogue *)0)->text)) return 1;
+    }
+    return 0;
+}
+
 static void sample_printers(const uint8_t *host, Conversation *log) {
-    static const uint32_t buffers[] = {
-        0x321f41c, 0x323bd4c, 0x324278c, 0x32491c0, 0x324fbf4, 0x3256628,
-        0x325d05c, 0x3263a90, 0x326a4c4, 0x3270ef8
-    };
     static Dialogue prior[ARRAYSIZE(buffers)];
     unsigned i;
     for (i = 0; i < ARRAYSIZE(buffers); ++i) {

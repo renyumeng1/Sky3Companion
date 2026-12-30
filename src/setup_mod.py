@@ -15,7 +15,7 @@ from reserve import growth_rows
 from runtime import ROOT, game_folder, process
 from terrain import Archive
 
-VERSION = "0.2.0"
+VERSION = "0.4.0"
 HOST = "6939b938b71b280ad9115e30ace16f97923a5c232414ce71f75f7f326ab9c75a"
 PLUGIN = "Sky3Companion.dll"
 RECORD = "installation.json"
@@ -82,11 +82,11 @@ def read_record(game, state):
     allowed = set(RUNTIME)
     if meta.get("version") == "0.1.0":
         allowed -= {"history.py", "history_ui.py", "records.py"}
-    elif meta.get("version") == VERSION and isinstance(meta.get("files"), dict):
+    elif meta.get("version") == "0.2.0" and isinstance(meta.get("files"), dict):
         # The first 0.2 preview kept the journal in memory.
         if set(meta["files"]) == allowed - {"records.py"}:
             allowed.remove("records.py")
-    else:
+    elif meta.get("version") != VERSION:
         raise ValueError("安装版本不匹配，请先检查原游戏目录")
     if (
         meta.get("game") != str(game)
@@ -142,7 +142,7 @@ def verify_active(game, state):
     meta = read_record(game, state)
     if not meta:
         raise ValueError("没有安装记录")
-    if set(meta["files"]) != set(RUNTIME):
+    if meta["version"] != VERSION or set(meta["files"]) != set(RUNTIME):
         raise ValueError("请运行安装脚本升级到当前版本")
     check_paths(paths, meta["files"], {})
     if not all(p.is_file() for p in paths.values()) or not os.access(paths["launch"], os.X_OK):

@@ -52,10 +52,11 @@ static BOOL pc_foreground(void) {
 // hotkeys or consume another window's key presses.
 static const BYTE pc_shortcuts[] = {
     VK_TAB, 'T', VK_F5, VK_F9, 'H', VK_RETURN, VK_ESCAPE, VK_END,
-    VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_F7, VK_SPACE
+    VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_F7, VK_SPACE, VK_F8
 };
 static volatile DWORD pc_taps[ARRAYSIZE(pc_shortcuts)];
 static HWND pc_key_window;
+static BOOL pc_closing;
 static HIMC pc_previous_ime;
 static BOOL pc_ime_detached;
 
@@ -97,9 +98,15 @@ static LRESULT CALLBACK pc_window_proc(HWND w, UINT msg, WPARAM key, LPARAM deta
     unsigned i;
     (void)data;
     if (w != pc_key_window) return DefSubclassProc(w, msg, key, details);
+    if (msg == WM_CLOSE || msg == WM_DESTROY) {
+        pc_closing = TRUE;
+        pc_detach_keyboard();
+        InterlockedAnd(&pc_input, ~PC_KEYBOARD);
+    }
     if (msg == WM_SETFOCUS && pc_alive()) pc_ime(w, TRUE);
     if (msg == WM_KEYDOWN) pc_tap(key, details);
     if (msg == WM_KILLFOCUS || msg == WM_NCDESTROY) {
+        cancel_battle();
         pc_ime(w, FALSE);
         for (i = 0; i < ARRAYSIZE(pc_taps); ++i) pc_taps[i] = 0;
     }
@@ -110,15 +117,6 @@ static LRESULT CALLBACK pc_window_proc(HWND w, UINT msg, WPARAM key, LPARAM deta
     }
     return DefSubclassProc(w, msg, key, details);
 }
-
-// Filter only the device owned by this game.
-typedef HRESULT (WINAPI *KeyboardState)(void *, DWORD, void *);
-typedef struct { void **vt; } GameKeyboard;
-static struct {
-    void *rtti[2], *vt[32];
-} pc_keyboard;
-static KeyboardState pc_keys_original;
-static GameKeyboard *pc_device;
 
 static HRESULT WINAPI pc_keys(void *self, DWORD size, void *data) {
     static DWORD resumed;
@@ -132,6 +130,11 @@ static HRESULT WINAPI pc_keys(void *self, DWORD size, void *data) {
     if (size != 256 || data != base + (0x995268 - 0x400000) ||
         !pc_alive() || !pc_foreground()) return result;
     if (FAILED(result)) return result;
+    {
+        DWORD request = (DWORD)InterlockedExchange((volatile LONG *)&pc->request, 0);
+        if (pc->busy || pc->review) cancel_battle();
+        else battle_keys(keys, request);
+    }
     // Consume only keys still down when closing the review. A held Escape
     // or Space must not open Camp or skip the next line on the first frame.
     if (resumed != pc_resume_tick) {
@@ -191,6 +194,7 @@ static DWORD WINAPI pc_read_pad(DWORD slot, XINPUT_STATE *state) {
     state->Gamepad.wButtons &= (WORD)~held[slot];
     if (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) {
         const WORD paired = XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_DPAD_UP |
+                            XINPUT_GAMEPAD_DPAD_DOWN |
                             XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START;
         if (!shoulder_since[slot]) shoulder_since[slot] = now;
         if (buttons & paired) chord[slot] = TRUE;
@@ -199,7 +203,8 @@ static DWORD WINAPI pc_read_pad(DWORD slot, XINPUT_STATE *state) {
     } else {
         shoulder_since[slot] = 0;
         if (chord[slot]) {
-            const WORD paired = XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_BACK |
+            const WORD paired = XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN |
+                                XINPUT_GAMEPAD_BACK |
                                 XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_LEFT_SHOULDER;
             state->Gamepad.wButtons &= (WORD)~paired;
             if (!(buttons & paired)) chord[slot] = FALSE;
@@ -209,31 +214,15 @@ static DWORD WINAPI pc_read_pad(DWORD slot, XINPUT_STATE *state) {
 }
 
 static void pc_attach_input(void) {
-    GameKeyboard *device = *(GameKeyboard **)(base + (0x992ee8 - 0x400000));
     HWND w = pc_game_window();
+    if (pc_closing) return;
     if (w && !pc_key_window && GetWindowThreadProcessId(w, NULL) == GetCurrentThreadId() &&
         SetWindowSubclass(w, pc_window_proc, 1, 0)) {
         pc_key_window = w;
         InterlockedOr(&pc_input, PC_WINDOW);
     }
     if (w && w == pc_key_window) pc_ime(w, pc_alive() && pc_foreground());
-    if (device && device != pc_device && device->vt && device->vt != pc_keyboard.vt) {
-        void **vt = device->vt;
-        MEMORY_BASIC_INFORMATION mem;
-        if (VirtualQuery(vt, &mem, sizeof(mem)) && mem.State == MEM_COMMIT &&
-            !(mem.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
-            (uintptr_t)vt >= (uintptr_t)mem.BaseAddress + sizeof(pc_keyboard.rtti) &&
-            (uintptr_t)vt + sizeof(pc_keyboard.vt) <= (uintptr_t)mem.BaseAddress + mem.RegionSize) {
-            memcpy(&pc_keyboard, vt - 2, sizeof(pc_keyboard));
-            pc_keys_original = (KeyboardState)vt[9];
-            pc_keyboard.vt[9] = (void *)pc_keys;
-            if (InterlockedCompareExchangePointer((void *volatile *)&device->vt,
-                    pc_keyboard.vt, vt) == vt) {
-                pc_device = device;
-                InterlockedOr(&pc_input, PC_KEYBOARD);
-            }
-        }
-    }
+    if (attach_keyboard(pc_keys)) InterlockedOr(&pc_input, PC_KEYBOARD);
     if (!pc_pad_original) {
         ReadPad *slot = (ReadPad *)(base + (0x5e331c - 0x400000));
         FARPROC original = GetProcAddress(GetModuleHandleW(L"xinput9_1_0.dll"), "XInputGetState");

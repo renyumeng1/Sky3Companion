@@ -89,6 +89,9 @@ class ReviewButtons:
             self.repeat = None
             self.opened = not self.opened
             return "open" if self.opened else "close"
+        if key == "down" and self.rb and not self.opened:
+            self.rb = False
+            return "battle"
         if not self.opened:
             return
         if key == "back":

@@ -15,7 +15,7 @@ from evdev import ecodes as e
 from bindings import Buttons, ReviewButtons
 from quick import Shortcut, Stop, foreground
 from reserve import CatchUp
-from runtime import ROOT, channel_path, process
+from runtime import B_CANCELLED, ROOT, channel_path, current, process, request_battle
 
 KEYS = {e.KEY_A: "LB", e.KEY_G: "RB", e.KEY_H: "M1", e.KEY_J: "M2"}
 KEYBOARD = "InputPlumber Keyboard"
@@ -148,6 +148,7 @@ def watch(out, game):
     worker = None
     review = ReviewPad()
     heartbeat = 0
+    last_battle = 0
     try:
         reserve = CatchUp()
     except (ValueError, OSError) as exc:
@@ -178,6 +179,10 @@ def watch(out, game):
     def review_action(action):
         nonlocal heartbeat
         if not action:
+            return
+        if action == "battle":
+            buttons.interrupt()
+            dispatch(action)
             return
         if action == "open":
             buttons.interrupt()
@@ -212,14 +217,20 @@ def watch(out, game):
             return
         if not action or worker or not focused:
             return
-        if action in ("turbo", "map", "save", "load", "aux_down") and not foreground():
+        if action in ("turbo", "map", "save", "load", "aux_down", "battle") and not foreground():
             reset()
             return
         if action == "turbo":
             turbo = not turbo
             send(e.KEY_T, turbo)
-        elif action == "aux_down":
-            send(e.KEY_M, True)
+        elif action in ("aux_down", "battle"):
+            frame = current()
+            if frame and frame.battle:
+                if action == "aux_down":
+                    buttons.aux = False
+                hud.send(True, turbo or rt, notice=request_battle(frame), seconds=2)
+            elif action == "aux_down":
+                send(e.KEY_M, True)
         elif action == "map":
             hud.send(True, turbo or rt, toggle=True)
         elif action == "hold":
@@ -276,6 +287,12 @@ def watch(out, game):
                 message = reserve.poll()
                 if message:
                     hud.send(focused, turbo or rt, notice=message, seconds=4)
+            if focused and not worker and not review.keys.opened:
+                frame = current()
+                if frame and frame.battle != last_battle:
+                    last_battle = frame.battle
+                    if last_battle == B_CANCELLED:
+                        hud.send(True, turbo or rt, notice=frame.battle_hint, seconds=2)
             dispatch(buttons.tick(now))
             hud.send(focused, turbo or rt)
             timeout = 0.04 if worker or buttons.quick or review.dev or review.keys.opened else 0.22
@@ -363,6 +380,7 @@ def main():
             if path and (not game or not game.exists()):
                 path.with_suffix(".levels").unlink(missing_ok=True)
                 path.with_suffix(".review").unlink(missing_ok=True)
+                path.with_suffix(".battle").unlink(missing_ok=True)
                 path.unlink(missing_ok=True)
 
 

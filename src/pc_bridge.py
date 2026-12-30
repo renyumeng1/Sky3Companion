@@ -23,7 +23,7 @@ WORD = struct.Struct("<I")
 HEADER = struct.Struct("<16I")
 TILE = struct.Struct("<8I")
 ACTIONS = ("Escape", "space", "Up", "Down", "Left", "Right")
-ALIVE, REVIEW, TURBO, KEY, UNTIL, LEVELS, BUSY = range(64, 92, 4)
+ALIVE, REVIEW, TURBO, KEY, UNTIL, LEVELS, BUSY, BATTLE = range(64, 96, 4)
 FOCUS, VIDEO, KEYBOARD, GAMEPAD, ROSTER, PAUSED = 1, 2, 4, 8, 16, 32
 WINDOW, NO_IME = 64, 128
 
@@ -130,7 +130,7 @@ class Channel:
         self.shown[slot] = bool(w)
 
     def release(self):
-        for word in (REVIEW, TURBO, KEY, UNTIL, BUSY, ALIVE):
+        for word in (REVIEW, TURBO, KEY, UNTIL, BUSY, BATTLE, ALIVE):
             self.put(word, 0)
         for i in range(len(TILES)):
             self.show(i)

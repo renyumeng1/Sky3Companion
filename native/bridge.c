@@ -47,6 +47,9 @@ static SRWLOCK progress_lock = SRWLOCK_INIT;
 static volatile LONG ready;
 static volatile LONG in_review;
 
+#include "keyboard.h"
+#include "encounter.h"
+
 #ifdef SKY3_WINDOWS
 #include "pc_channel.h"
 #else
@@ -81,7 +84,7 @@ static DWORD pane(unsigned i) {
 static int exploring(const volatile uint8_t *live) {
     return (*(const volatile DWORD *)(live + 0x26bf4) >> 16) == 0x21 &&
            !*(const volatile DWORD *)(live + 28) &&
-           (*(const volatile DWORD *)(live + 36) & 0x80a0) == 0x8000 &&
+           (*(const volatile DWORD *)(live + 36) & 0x480a0) == 0x8000 &&
            !(*(const volatile DWORD *)(live + 40) & 1) &&
            !pane(1) && !pane(4) && !pane(7) && !pane(12) &&
            !(pane(16) & 255) && !(pane(17) & 255) &&
@@ -174,14 +177,14 @@ report:
 // A fresh, empty marker is maintained by the visible review window. The
 // timestamp expires on its own if either helper stops responding. No player
 // input, offsets or game commands are accepted through this file.
-static WCHAR review_path[MAX_PATH];
-static volatile LONG review_until;
+static WCHAR review_path[MAX_PATH], battle_path[MAX_PATH];
+static volatile LONG review_until, battle_request;
 
-static void watch_review(void) {
+static ULONGLONG recent_marker(const WCHAR *path, ULONGLONG age) {
     WIN32_FILE_ATTRIBUTE_DATA data;
     FILETIME now;
     ULARGE_INTEGER written, clock;
-    if (GetFileAttributesExW(review_path, GetFileExInfoStandard, &data) &&
+    if (GetFileAttributesExW(path, GetFileExInfoStandard, &data) &&
         !(data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
         !data.nFileSizeHigh && !data.nFileSizeLow) {
         GetSystemTimeAsFileTime(&now);
@@ -190,12 +193,32 @@ static void watch_review(void) {
         written.LowPart = data.ftLastWriteTime.dwLowDateTime;
         written.HighPart = data.ftLastWriteTime.dwHighDateTime;
         if (clock.QuadPart >= written.QuadPart &&
-            clock.QuadPart - written.QuadPart < 9000000ULL) {
-            InterlockedExchange(&review_until, (LONG)(GetTickCount() + 1000));
-            return;
-        }
+            clock.QuadPart - written.QuadPart < age) return written.QuadPart;
     }
-    InterlockedExchange(&review_until, 0);
+    return 0;
+}
+
+static void watch_review(void) {
+    static ULONGLONG last;
+    ULONGLONG marker = recent_marker(battle_path, 3500000ULL);
+    int review = recent_marker(review_path, 9000000ULL) != 0;
+    InterlockedExchange(&review_until, review ? (LONG)(GetTickCount() + 1000) : 0);
+    if (marker && marker != last) {
+        last = marker;
+        if (!review) InterlockedExchange(&battle_request, (LONG)GetTickCount());
+    }
+}
+
+static HRESULT WINAPI deck_keys(void *self, DWORD size, void *data) {
+    HRESULT result = pc_keys_original(self, size, data);
+    if (size == 256 && data == base + (0x995268 - 0x400000)) {
+        DWORD request = (DWORD)InterlockedExchange(&battle_request, 0);
+        HWND w = *(HWND volatile *)(base + (0x9bd1fc - 0x400000));
+        if (FAILED(result) || !w || w != GetForegroundWindow() || review_until)
+            cancel_battle();
+        else battle_keys((BYTE *)data, request);
+    }
+    return result;
 }
 
 // Use the game's existing message loop. The publisher keeps running and
@@ -205,10 +228,19 @@ static void CALLBACK on_review(HWND hwnd, UINT message, UINT_PTR timer, DWORD no
     for (;;) {
         DWORD until = (DWORD)InterlockedCompareExchange(&review_until, 0, 0);
         if (!until || (LONG)(until - GetTickCount()) <= 0) break;
+        cancel_battle();
+        InterlockedExchange(&battle_request, 0);
         InterlockedExchange(&in_review, 1);
         Sleep(8);
     }
     InterlockedExchange(&in_review, 0);
+    // The SteamOS helper sends only a single, expiring request. Restore the
+    // original device immediately after the attempt, also on focus loss.
+    if (battle_request && GetTickCount() - (DWORD)battle_request >= 500)
+        InterlockedExchange(&battle_request, 0);
+    if (skip.phase && GetTickCount() - skip.since > 15000) cancel_battle();
+    if (battle_request || skip.phase) attach_keyboard(deck_keys);
+    else if (pc_device) pc_detach_keyboard();
 }
 #endif
 
@@ -221,6 +253,7 @@ static void snapshot(void) {
     sample_printers(base, &conversation);
     memcpy(frame.recent, conversation.recent, sizeof(frame.recent));
     frame.paused = (uint32_t)InterlockedCompareExchange(&in_review, 0, 0);
+    frame.paused |= battle_status() << 8;
     frame.signature = 0x33434b53;
     frame.tick = frame.end = GetTickCount();
     frame.scene = *(const volatile DWORD *)(live + 0x26bf4);
@@ -275,6 +308,8 @@ static DWORD WINAPI publish(void *unused) {
     lstrcpyW(channel, path);
     lstrcpyW(review_path, path);
     lstrcatW(review_path, L".review");
+    lstrcpyW(battle_path, path);
+    lstrcatW(battle_path, L".battle");
     for (;;) {
         if (attempts < 240 && !(attempts++ % 12) && load_growth()) {
             attempts = 240;
@@ -306,6 +341,7 @@ __declspec(dllexport) void __cdecl lb_init(void) {
         nt->OptionalHeader.ImageBase != 0x400000 ||
         InterlockedExchange(&started, 1)) return;
     base = (uint8_t *)host;
+    battle_thread = GetCurrentThreadId();
     thread = CreateThread(NULL, 0, publish, NULL, 0, NULL);
     if (thread) {
         CloseHandle(thread);

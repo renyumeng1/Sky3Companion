@@ -165,5 +165,19 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0
 
     float4 baseBlended = float4(lerp(linRawRgb, linClean.rgb, strength01), linClean.a);
     float4 outColor = baseBlended + strength * (recon - linClean);
+    if (c0.w > 0.5) {
+        // Trace the two local colour regions through the source texel centres.
+        // Keep smooth ramps and small shifts in colour; only compress the blend
+        // across a coherent boundary. No cross-tile sampling beyond the sampler.
+        float3 axis=hi4.rgb-lo4.rgb;
+        float span=dot(axis,axis);
+        float edge=smoothstep(.012,.184,span);
+        float pos=saturate(dot(recon.rgb-lo4.rgb,axis)/max(span,.0001));
+        float contour=smoothstep(.19,.81,pos);
+        float weight=(.49+.29*aniso)*edge*strength01;
+        outColor.rgb=clamp(outColor.rgb+(contour-pos)*axis*weight,lo4.rgb,hi4.rgb);
+        // Alpha coverage is data (letter strokes, cut-outs, particles).
+        outColor.a=linClean.a;
+    }
     return saturate(clamp(outColor, min(lo4, baseBlended), max(hi4, baseBlended)));
 }

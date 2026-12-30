@@ -13,9 +13,17 @@ cl /nologo /O2 /W4 /WX /MT /utf-8 /Fo:build\ /Fe:build\test_reserve.exe tests\te
 if errorlevel 1 exit /b 1
 build\test_reserve.exe
 if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /O2 /W4 /WX /MT /utf-8 /Fo:build\ /Fe:build\test_battle.exe tests\test_battle.c
+if errorlevel 1 exit /b 1
+build\test_battle.exe
+if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /O2 /W4 /WX /MT /utf-8 /Fo:build\ /Fe:build\test_graphics.exe tests\test_graphics.c
 if errorlevel 1 exit /b 1
 build\test_graphics.exe
+if not "%errorlevel%"=="0" exit /b 1
+cl /nologo /O2 /W4 /WX /MT /utf-8 /Fo:build\ /Fe:build\test_art.exe tests\test_art.c
+if errorlevel 1 exit /b 1
+build\test_art.exe
 if not "%errorlevel%"=="0" exit /b 1
 if /I not "%~1"=="windows" exit /b 0
 if not exist build\pc\native mkdir build\pc\native

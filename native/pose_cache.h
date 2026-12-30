@@ -3,12 +3,13 @@
 // copied, immutable samples of a sprite that was actually drawn.
 #pragma once
 #include "sprites.h"
+#include "contours.h"
 
 enum { UNUSED, QUEUED, RENDERING, READY, INVALID };
 enum { POSE_LIMIT = 96, TEXTURE_LIMIT = 18 };
 typedef struct {
     volatile LONG state;
-    unsigned age, ticket, generation, scale, intensity;
+    unsigned age, ticket, generation, scale, intensity, contours;
     uint16_t samples[S3_SIDE*S3_SIDE];
     Bounds tile;
     uint8_t *pixels;
@@ -24,13 +25,14 @@ typedef struct {
 static Pose poses[POSE_LIMIT];
 static Resident residents[TEXTURE_LIMIT];
 static unsigned stamp, generation = 1, intensity = 100, scale = 4;
+static unsigned contour_actors, immediate_poses;
 static HANDLE pending;
 
 static int prepare_pose(Pose *pose, Filter *filter) {
     int count, size, factor = pose->scale;
     Bounds box, tile;
     count = bounds(pose->samples,&box);
-    if (count < 16 || count > 30000) return 0;
+    if (count < 16 || (!pose->contours && count > 30000)) return 0;
     tile = tile_area(box,factor);
     if ((tile.right-tile.left)*(tile.bottom-tile.top) > 262144) {
         factor = 2;
@@ -43,7 +45,11 @@ static int prepare_pose(Pose *pose, Filter *filter) {
     if (!pose->pixels) return 0;
     pose->tile = tile;
     pose->scale = factor;
-    supersample(filter,pose->samples,box,pose->pixels,pose->pitch,pose->intensity*0.01f,factor);
+    if (pose->contours)
+        trace_cel(pose->samples,box,pose->pixels,pose->pitch,pose->intensity*0.01f,factor);
+    else
+        supersample(filter,pose->samples,box,pose->pixels,pose->pitch,pose->intensity*0.01f,factor);
+    if(pose->contours)cel_guard(pose->pixels,pose->pitch,tile.bottom-tile.top);
     return 1;
 }
 
@@ -118,7 +124,22 @@ static Pose *lookup_pose(const uint16_t *data) {
         slot->generation = generation;
         slot->intensity = intensity;
         slot->scale = scale;
+        slot->contours = contour_actors;
         memcpy(slot->samples,data,sizeof(slot->samples));
+        // Resolve small cels on the very first draw. Deferring one frame each
+        // time the actor turns made the original low-resolution edges flicker.
+        // On map changes many actors arrive together. Bound render thread
+        // work and let the existing background queue handle the rest.
+        if(contour_actors && immediate_poses < 2) {
+            Bounds area;
+            int n=bounds(data,&area);
+            if(n>=16 && n<=4200 && area.right-area.left<=80 && area.bottom-area.top<=112) {
+                int ok=prepare_pose(slot,NULL);
+                ++immediate_poses;
+                InterlockedExchange(&slot->state,ok?READY:INVALID);
+                return ok?slot:NULL;
+            }
+        }
         InterlockedExchange(&slot->state,QUEUED);
         SetEvent(pending);
     }

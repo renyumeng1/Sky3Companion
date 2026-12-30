@@ -1,5 +1,7 @@
 """Windows shortcuts, frame transport and installer. Uses only temporary, synthetic data."""
 
+import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -8,10 +10,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import bindings
 import pc_bridge as bridge
 import pc_controls as keys
 import pc_install as installer
 import quick
+import runtime
 
 
 class Actions(unittest.TestCase):
@@ -28,6 +32,7 @@ class Actions(unittest.TestCase):
                 (keys.LOG, "open"),
                 (keys.SAVE, "save"),
                 (keys.ZOOM, "zoom"),
+                (keys.SKIP, "battle"),
             )
         ):
             self.assertEqual(self.tick(key, 1 + i), action)
@@ -52,6 +57,7 @@ class Actions(unittest.TestCase):
                 (keys.LB, "turbo"),
                 (keys.UP, "open"),
                 (keys.VIEW, "save"),
+                (keys.DOWN, "battle"),
             )
         ):
             self.tick(keys.RB, 3 + i)
@@ -63,6 +69,42 @@ class Actions(unittest.TestCase):
         self.assertEqual(self.tick(keys.Y, 8, True), "last")
         self.assertEqual(self.tick(keys.A, 9, True), "play")
         self.assertEqual(self.tick(keys.B, 10, True), "close")
+
+    def test_battle_bindings_and_review(self):
+        self.assertIsNone(self.tick(keys.SKIP, 1, review=True))
+        self.assertIsNone(self.tick(keys.SKIP, 2))
+        self.tick(0, 3)
+        self.assertIsNone(self.tick(keys.SKIP, 4, busy=True))
+        self.assertEqual(self.tick(keys.RB | keys.DOWN, 5, review=True), "down")
+        pad = bindings.ReviewButtons()
+        pad.change("RB", True, 1)
+        self.assertEqual(pad.change("down", True, 1.1), "battle")
+        self.assertFalse(pad.opened)
+        pad.change("RB", True, 2)
+        self.assertEqual(pad.change("up", True, 2.1), "open")
+        pad.change("RB", True, 3)
+        self.assertEqual(pad.change("down", True, 3.1), "down")
+        buttons = bindings.Buttons()
+        self.assertEqual(buttons.change("M2", True, 4), "aux_down")
+        self.assertEqual(buttons.change("M2", False, 4.1), "aux_up")
+        buttons.change("RB", True, 5)
+        self.assertEqual(buttons.change("M2", True, 5.1), "hold")
+        self.assertEqual(buttons.change("M2", False, 6.2), "load")
+
+    def test_battle_never_draws_a_field_map(self):
+        raw = bytearray(runtime.SIZE)
+        struct.pack_into("<5I", raw, 0, runtime.MAGIC, 100, 0x2103C8, 12, 0x3078004)
+        for battle in range(10):
+            for pause in (0, 1):
+                struct.pack_into("<II", raw, runtime.END_DIALOGUE, (battle << 8) | pause, 100)
+                frame = runtime.decode(raw)
+                self.assertFalse(frame.field)
+                self.assertEqual(frame.paused, bool(pause))
+                self.assertEqual(frame.can_skip, battle in (3, 4) and not pause)
+                self.assertTrue(frame.battle_hint)
+        struct.pack_into("<II", raw, 12, 0, 0x3008005)
+        self.assertTrue(runtime.decode(raw).field)
+        self.assertFalse(runtime.decode(raw).can_skip)
 
     def test_load_requires_release_after_a_second(self):
         for chord in (keys.LOAD, keys.START | keys.RB):
@@ -129,6 +171,7 @@ class Transport(unittest.TestCase):
             bridge.KEY,
             bridge.UNTIL,
             bridge.BUSY,
+            bridge.BATTLE,
         ):
             self.ch.put(word, 1)
         self.ch.release()
@@ -137,6 +180,7 @@ class Transport(unittest.TestCase):
             self.assertEqual(self.ch.get(offset + 4), 0)
         self.assertEqual(self.ch.buffer[64:84], bytes(20))
         self.assertEqual(self.ch.get(bridge.BUSY), 0)
+        self.assertEqual(self.ch.get(bridge.BATTLE), 0)
 
     def test_invalid_pixels_and_missing_focus(self):
         surface = SimpleNamespace(get_width=lambda: 321, get_height=lambda: 1)
@@ -218,6 +262,64 @@ class WindowsInstall(unittest.TestCase):
         self.assertEqual(self.scene.read_bytes(), b"original script")
         self.assertFalse((self.game / installer.BACKUP).exists())
         self.assertFalse((self.game / installer.APP).exists())
+
+    def previous(self):
+        self.files[installer.APP + "/atlas.json"] = b"existing map"
+        installer.deploy(self.game)
+        self.record = self.game / installer.BACKUP / installer.MANIFEST
+        record = json.loads(self.record.read_bytes())
+        record["version"] = installer.PREVIOUS
+        self.record.write_bytes(json.dumps(record).encode())
+        self.prefs = self.game / "data/plugins/Sky3Companion.ini"
+        self.prefs.write_bytes(b"custom settings")
+        for mocked in (
+            patch.object(installer, "validate_game"),
+            patch.object(
+                installer, "runtime_files", return_value=({installer.APP + "/pc.py": b"new"}, b"dll2")
+            ),
+        ):
+            mocked.start()
+            self.addCleanup(mocked.stop)
+
+    def test_upgrade_preserves_the_first_backup(self):
+        self.previous()
+        original = self.record.read_bytes()
+        self.assertIn("可从", installer.deploy(self.game, check=True))
+        self.assertEqual(self.record.read_bytes(), original)
+        self.assertEqual((self.game / installer.DLL).read_bytes(), b"plugin")
+        self.assertIn("已升级", installer.deploy(self.game))
+        self.assertIn("校验通过", installer.deploy(self.game))
+        self.assertEqual((self.game / installer.APP / "pc.py").read_bytes(), b"new")
+        self.assertEqual((self.game / installer.DLL).read_bytes(), b"dll2")
+        self.assertEqual(self.scene.read_bytes(), b"updated script")
+        self.assertEqual((self.game / installer.APP / "atlas.json").read_bytes(), b"existing map")
+        self.assertEqual(self.prefs.read_bytes(), b"custom settings")
+        installer.uninstall(self.game)
+        self.assertEqual(self.scene.read_bytes(), b"original script")
+        self.assertEqual(self.prefs.read_bytes(), b"custom settings")
+
+    def test_upgrade_failure_rolls_back_runtime_and_record(self):
+        self.previous()
+        original = self.record.read_bytes()
+        replace = installer.replace
+
+        def fail(path, data):
+            if path == self.record:
+                raise OSError("manifest write failure")
+            replace(path, data)
+
+        with patch.object(installer, "replace", fail):
+            with self.assertRaises(OSError):
+                installer.deploy(self.game)
+        self.assertEqual(self.record.read_bytes(), original)
+        self.assertEqual(installer.inspect(self.game)[0]["version"], installer.PREVIOUS)
+        self.assertEqual((self.game / installer.DLL).read_bytes(), b"plugin")
+        self.assertEqual((self.game / installer.APP / "pc.py").read_bytes(), b"app")
+        self.scene.write_bytes(b"new translation")
+        with self.assertRaises(ValueError):
+            installer.deploy(self.game)
+        self.assertEqual(self.scene.read_bytes(), b"new translation")
+        self.assertEqual(self.record.read_bytes(), original)
 
     def test_no_foreign_paths(self):
         for rel in (

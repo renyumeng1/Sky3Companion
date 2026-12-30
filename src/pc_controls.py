@@ -7,6 +7,7 @@ UP, DOWN, LEFT, RIGHT, START, VIEW = 1, 2, 4, 8, 16, 32
 LB, RB, A, B, Y = 0x100, 0x200, 0x1000, 0x2000, 0x8000
 TAB, TURBO, SAVE, LOAD, LOG, ENTER, ESC, END = (1 << i for i in range(16, 24))
 K_UP, K_DOWN, K_LEFT, K_RIGHT, ZOOM, SPACE = (1 << i for i in range(24, 30))
+SKIP = 1 << 30
 DIRECTIONS = {
     "up": UP | K_UP,
     "down": DOWN | K_DOWN,
@@ -77,6 +78,8 @@ class Controls:
                 self.next = now + (0.18 if self.repeat in ("left", "right") else 0.105)
                 return self.repeat
             return
+        if new & SKIP or (buttons & RB and new & DOWN):
+            return "battle"
         if new & TURBO or (buttons & LB and buttons & RB and new & (LB | RB)):
             return "turbo"
         if new & SAVE or (buttons & RB and new & VIEW):
