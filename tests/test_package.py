@@ -38,5 +38,9 @@ class Distribution(unittest.TestCase):
         self.assertNotIn(b"](docs/screenshots/", tagged)
         self.assertEqual(
             tagged.count(b"raw.githubusercontent.com/"),
-            len(list((release.ROOT / "docs/screenshots").glob("*.jpg"))),
+            sum(
+                p.suffix in {".jpg", ".png"} for p in (release.ROOT / "docs/screenshots").iterdir()
+            ),
         )
+        self.assertIn(b"/v0.3.0/docs/screenshots/pc-overview.png", tagged)
+        self.assertIn(b"/v0.2.0/docs/screenshots/field.jpg", tagged)

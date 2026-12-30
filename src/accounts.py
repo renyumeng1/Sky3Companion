@@ -26,7 +26,24 @@ def select_account(contents, name):
     return found[0] if len(found) == 1 else None
 
 
+def windows_user():
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            steam = Path(winreg.QueryValueEx(key, "SteamPath")[0])
+            with winreg.OpenKey(key, "ActiveProcess") as process:
+                uid = winreg.QueryValueEx(process, "ActiveUser")[0]
+        if steam.is_absolute() and isinstance(uid, int) and 0 < uid <= 0xFFFFFFFF:
+            return steam, uid
+    except (OSError, TypeError):
+        pass
+    return None, None
+
+
 def active_user():
+    if os.name == "nt":
+        return windows_user()
     steam = Path(
         os.getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH") or Path.home() / ".local/share/Steam"
     )

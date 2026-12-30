@@ -18,7 +18,13 @@ static struct {
 static WCHAR preferences[MAX_PATH];
 static IDirect3DPixelShader9 *materials[2];
 static unsigned strengths[2] = {100,85};
+#ifdef SKY3_WINDOWS
+static void pc_reset(void);
+#endif
 #include "atlas_cache.h"
+#ifdef SKY3_WINDOWS
+#include "pc_render.h"
+#endif
 
 static void configure_graphics(void) {
     static DWORD last;
@@ -205,6 +211,54 @@ static HRESULT WINAPI character_draw(SkyDevice *d, D3DPRIMITIVETYPE primitive,
     return hr;
 }
 
+#ifdef SKY3_WINDOWS
+// Native D3D9 can allocate a per-device table on the heap. Check where the
+// implementation lives and which process owns its window, not the allocator.
+static int pc_device_matches(SkyDevice *d) {
+    MEMORY_BASIC_INFORMATION code;
+    D3DDEVICE_CREATION_PARAMETERS params;
+    DWORD pid = 0;
+    HWND game = *(HWND volatile *)(base + (0x9bd1fc - 0x400000));
+    if (!VirtualQuery((const void *)d->lpVtbl->GetDeviceCaps, &code, sizeof(code)) ||
+        code.AllocationBase != GetModuleHandleW(L"d3d9.dll") ||
+        FAILED(IDirect3DDevice9_GetCreationParameters(d, &params)) ||
+        params.hFocusWindow != game || !game) return 0;
+    return GetWindowThreadProcessId(game, &pid) && pid == GetCurrentProcessId();
+}
+
+static IDirect3DDevice9Vtbl pc_original;
+
+// The Windows runtime keeps private dispatch slots next to the public
+// interface. StateBlock::Apply uses some of them, so the native device must
+// retain its table at the original address. Only touch the embedded table
+// of this one device. Read-only shared tables always stay read-only.
+static int pc_embedded_table(SkyDevice *d, const MEMORY_BASIC_INFORMATION *region) {
+    MEMORY_BASIC_INFORMATION object;
+    uintptr_t offset = (uintptr_t)d->lpVtbl - (uintptr_t)d;
+    return region->Type == MEM_PRIVATE && region->Protect == PAGE_READWRITE &&
+           offset >= sizeof(*d) && offset < 65536 &&
+           VirtualQuery(d, &object, sizeof(object)) &&
+           object.AllocationBase == region->AllocationBase;
+}
+
+static void pc_bind_device(SkyDevice *d) {
+    IDirect3DDevice9Vtbl *table = d->lpVtbl;
+    pc_original = *table;
+    device_api = &pc_original;
+#define PC_BIND(method) InterlockedExchangePointer((void *volatile *)&table->method, \
+                                                  (void *)local_api.methods.method)
+    PC_BIND(Reset);
+    PC_BIND(Present);
+    PC_BIND(EndScene);
+    PC_BIND(DrawPrimitive);
+    PC_BIND(DrawIndexedPrimitive);
+    PC_BIND(DrawPrimitiveUP);
+    PC_BIND(DrawIndexedPrimitiveUP);
+#undef PC_BIND
+    active_device = d;
+}
+#endif
+
 static void render_attach(void) {
     SkyDevice *d = *(SkyDevice **)(base + (0x9919fc - 0x400000));
     MEMORY_BASIC_INFORMATION region;
@@ -213,16 +267,26 @@ static void render_attach(void) {
     configure_graphics();
     if (active_device || !d->lpVtbl) return;
     if (!VirtualQuery(d->lpVtbl, &region, sizeof(region)) ||
-        region.AllocationBase != GetModuleHandleW(L"d3d9.dll") ||
+        region.State != MEM_COMMIT || (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
         (uintptr_t)d->lpVtbl < (uintptr_t)region.BaseAddress + sizeof(local_api.rtti) ||
         (uintptr_t)d->lpVtbl + sizeof(local_api) > (uintptr_t)region.BaseAddress + region.RegionSize)
         return;
+#ifdef SKY3_WINDOWS
+    if (!pc_device_matches(d)) return;
+    if (!pc_embedded_table(d, &region) &&
+        region.AllocationBase != GetModuleHandleW(L"d3d9.dll")) return;
+#else
+    if (region.AllocationBase != GetModuleHandleW(L"d3d9.dll")) return;
+#endif
     if (FAILED(IDirect3DDevice9_GetDeviceCaps(d, &caps)) ||
         caps.MaxTextureWidth < S3_SIDE * 4 || caps.MaxTextureHeight < S3_SIDE * 4 ||
         IDirect3DDevice9_TestCooperativeLevel(d) != D3D_OK) return;
-    // The original table stays read-only. Only this particular device's
-    // draw methods change, preserving the rest of the rendering pipeline.
+    // Preserve the original draw methods and all extended device calls.
     device_api = d->lpVtbl;
+#ifdef SKY3_WINDOWS
+    if (pc_embedded_table(d, &region)) local_api.methods = *device_api;
+    else
+#endif
     memcpy(&local_api, (const uint8_t *)device_api - sizeof(local_api.rtti), sizeof(local_api));
     if (!start_filter()) return;
     if (caps.PixelShaderVersion >= D3DPS_VERSION(3,0)) {
@@ -233,11 +297,20 @@ static void render_attach(void) {
         device_api->CreatePixelShader(d,(const DWORD *)s3_detail_ps,&detail_shader);
     }
     local_api.methods.Reset = reset_graphics;
+#ifdef SKY3_WINDOWS
+    local_api.methods.Present = pc_present;
+#endif
     local_api.methods.EndScene = end_graphics;
     local_api.methods.DrawPrimitive = character_draw;
     local_api.methods.DrawIndexedPrimitive = scene_draw;
     local_api.methods.DrawPrimitiveUP = overlay_draw;
     local_api.methods.DrawIndexedPrimitiveUP = indexed_draw;
+#ifdef SKY3_WINDOWS
+    if (pc_embedded_table(d, &region)) {
+        pc_bind_device(d);
+        return;
+    }
+#endif
     if (InterlockedCompareExchangePointer((void *volatile *)&d->lpVtbl,
             &local_api.methods, device_api) == device_api)
         active_device = d;

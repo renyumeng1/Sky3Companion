@@ -169,13 +169,16 @@ def key(c, x, y, symbol, caption, tint):
     c.save()
     c.set_source_rgba(0.025, 0.045, 0.095, 0.96)
     c.new_path()
-    c.arc(x, y, 20, 0, math.tau)
+    if len(symbol) == 1:
+        c.arc(x, y, 20, 0, math.tau)
+    else:
+        outline(c, x - 40, y - 20, 80, 40, 8)
     c.fill_preserve()
     c.set_source_rgba(*tint)
     c.set_line_width(2.5)
     c.stroke()
-    label(c, symbol, x, y - 0.7, 25, tint, True)
-    label(c, caption, x + 72, y, 30, CREAM, True)
+    label(c, symbol, x, y - 0.7, 22 if len(symbol) > 1 else 25, tint, True)
+    label(c, caption, x + (90 if len(symbol) > 1 else 72), y, 30, CREAM, True)
     c.restore()
 
 
@@ -265,7 +268,7 @@ def card(c, art, line, y, height, selected):
         c.fill()
 
 
-def draw_review(c, height, book, art, can_replay):
+def draw_review(c, height, book, art, can_replay, *, keyboard=False):
     c.set_source_rgba(0.005, 0.01, 0.03, 0.49)
     c.paint()
     panel = min(height - 76, 1090)
@@ -322,8 +325,8 @@ def draw_review(c, height, book, art, can_replay):
     if total:
         arrows(c, 295, footer, False, "逐句")
         arrows(c, 558, footer, True, "翻页")
-        key(c, 856, footer, "Y", "最新", GOLD)
+        key(c, 856, footer, "End" if keyboard else "Y", "最新", GOLD)
         if can_replay:
-            key(c, 1157, footer, "A", "重听", (0.56, 0.96, 0.61, 1))
-    key(c, 1507, footer, "B", "返回", (1, 0.58, 0.49, 1))
+            key(c, 1157, footer, "Enter" if keyboard else "A", "重听", (0.56, 0.96, 0.61, 1))
+    key(c, 1507, footer, "Esc" if keyboard else "B", "返回", (1, 0.58, 0.49, 1))
     c.restore()

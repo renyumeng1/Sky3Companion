@@ -44,8 +44,13 @@ static const uint32_t panel[] = {
 static GrowthBook growth;
 static Progress progress;
 static SRWLOCK progress_lock = SRWLOCK_INIT;
-static WCHAR channel[MAX_PATH];
 static volatile LONG ready;
+static volatile LONG in_review;
+
+#ifdef SKY3_WINDOWS
+#include "pc_channel.h"
+#else
+static WCHAR channel[MAX_PATH];
 
 // The service prepares a validated table from the installed game. No paths,
 // character addresses, stat patches or user commands are accepted from it.
@@ -65,6 +70,7 @@ static BOOL load_growth(void) {
     CloseHandle(file);
     return valid;
 }
+#endif
 
 #include "graphics.h"
 
@@ -101,9 +107,17 @@ static void CALLBACK on_field(HWND hwnd, UINT message, UINT_PTR timer, DWORD now
     unsigned goal, i;
     uint8_t *live = base + 0x2aadc90;
     (void)hwnd; (void)message; (void)timer; (void)now;
-    if (busy || !InterlockedCompareExchange(&ready, 0, 0)) return;
-    busy = 1;
+    if (busy) return;
+#ifdef SKY3_WINDOWS
     render_attach();
+    pc_attach_input();
+    if (in_review) return;
+#endif
+    if (!InterlockedCompareExchange(&ready, 0, 0)) return;
+    busy = 1;
+#ifndef SKY3_WINDOWS
+    render_attach();
+#endif
     if (!p.status) p.seen = growth.seen;
     p.status = 1;
     if (!exploring(live)) {
@@ -156,11 +170,12 @@ report:
     busy = 0;
 }
 
+#ifndef SKY3_WINDOWS
 // A fresh, empty marker is maintained by the visible review window. The
 // timestamp expires on its own if either helper stops responding. No player
 // input, offsets or game commands are accepted through this file.
 static WCHAR review_path[MAX_PATH];
-static volatile LONG review_until, in_review;
+static volatile LONG review_until;
 
 static void watch_review(void) {
     WIN32_FILE_ATTRIBUTE_DATA data;
@@ -195,6 +210,7 @@ static void CALLBACK on_review(HWND hwnd, UINT message, UINT_PTR timer, DWORD no
     }
     InterlockedExchange(&in_review, 0);
 }
+#endif
 
 static Conversation conversation;
 
@@ -237,6 +253,9 @@ static void snapshot(void) {
     ReleaseSRWLockExclusive(&progress_lock);
 }
 
+#ifdef SKY3_WINDOWS
+#include "pc_publish.h"
+#else
 static DWORD WINAPI publish(void *unused) {
     WCHAR path[96] = L"Z:\\dev\\shm\\sky3-";
     const DWORD prefix = (DWORD)lstrlenW(path);
@@ -271,6 +290,7 @@ static DWORD WINAPI publish(void *unused) {
     CloseHandle(file);
     return 0;
 }
+#endif
 
 __declspec(dllexport) void __cdecl lb_init(void) {
     const BYTE *host = (const BYTE *)GetModuleHandleW(NULL);
@@ -290,6 +310,8 @@ __declspec(dllexport) void __cdecl lb_init(void) {
     if (thread) {
         CloseHandle(thread);
         SetTimer(NULL, 0, 220, on_field);
+#ifndef SKY3_WINDOWS
         SetTimer(NULL, 0, 20, on_review);
+#endif
     }
 }

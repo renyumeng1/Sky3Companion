@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 
 import cairo
 
@@ -25,6 +26,7 @@ _PANGOCAIRO = None
 
 _FONT_LATIN = "DejaVu Sans"
 if sys.platform == "win32":
+    _FONT_LATIN = "Segoe UI"
     _FONT_CJK = "Microsoft YaHei"
 elif sys.platform == "darwin":
     _FONT_CJK = "PingFang SC"
@@ -45,6 +47,39 @@ _LIVE_GEM = (0.322, 0.898, 0.722)
 _SAVE_GEM = (0.910, 0.659, 0.275)
 
 _KIND_ORDER = {"read": 0, "opened": 0, "npc": 1, "exit": 2, "chest": 3, "quest": 4}
+
+
+def gear(c, sprite):
+    def rotor():
+        c.scale(100 / sprite.get_width(), 100 / sprite.get_height())
+        c.set_source_surface(sprite, -sprite.get_width() / 2, -sprite.get_height() * (130 / 256))
+        c.get_source().set_filter(cairo.FILTER_GOOD)
+        c.paint()
+
+    c.save()
+    c.rotate(time.monotonic() * math.tau / 6)
+    rotor()
+    c.restore()
+    c.save()
+    c.arc(0, 0, 10, 0, math.tau)
+    c.clip()
+    rotor()
+    c.restore()
+    c.move_to(-220, -14)
+    c.line_to(-62, -14)
+    c.line_to(-45, 14)
+    c.line_to(-204, 14)
+    c.close_path()
+    c.set_line_width(2)
+    c.set_source_rgba(0.09, 0.15, 0.23, 0.92)
+    c.stroke_preserve()
+    c.set_source_rgba(1, 0.99, 0.92, 0.98)
+    c.fill()
+    c.select_font_face(_FONT_LATIN, cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    c.set_source_rgb(0.13, 0.25, 0.36)
+    c.set_font_size(14)
+    c.move_to(-204, 5)
+    c.show_text("High-Speed Mode")
 
 
 def _init_pango() -> bool:

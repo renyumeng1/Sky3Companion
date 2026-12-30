@@ -5,9 +5,9 @@ import re
 from pathlib import Path
 from struct import unpack_from
 
-from archive import entries, unpack
+from archive import entries
 from install import PATCH_DIR, replace
-from npc import READ, functions, prepare_scenes, u16, word
+from npc import READ, functions, prepare_scenes, scene_data, u16, word
 
 # Treasure handlers test their own unopened flag, play the opening sound,
 # animate an object and then set the same scenario flag when loot is granted.
@@ -118,11 +118,15 @@ def build_index(game, output):
     markers = {}
     if vanilla:
         prepare_scenes(idx, data, markers=markers)
+    return write_index(idx, data, markers, output)
+
+
+def write_index(idx, data, markers, output, overrides=None):
     atlas = {}
     for e in entries(idx):
         if not re.fullmatch(r"[a-z]\d{4}\._sn", e.name):
             continue
-        raw = unpack(e.payload(data))
+        raw = scene_data(e, data, overrides)
         if len(raw) < 100:
             continue
         try:

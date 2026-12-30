@@ -70,7 +70,7 @@ def observed(folder, history):
 
 
 class CatchUp:
-    def __init__(self, folder=None, root=ROOT):
+    def __init__(self, folder=None, root=ROOT, *, send_table=None, game=None):
         folder = folder or save_folder()
         channel = channel_path()
         self.poll_at = 0
@@ -79,20 +79,27 @@ class CatchUp:
         self.channel = None
         self.warned = False
         self.started = time.monotonic()
-        if not folder or not channel:
+        if not folder or (not channel and not send_table):
             return
         self.history = root / ("seen-" + folder.parents[2].name)
         self.known = observed(folder, self.history)
-        table = struct.pack("<II", MAGIC, self.known) + growth_rows(game_folder())
-        replace(channel.with_suffix(".levels"), table)
+        table = struct.pack("<II", MAGIC, self.known) + growth_rows(game or game_folder())
+        if send_table:
+            send_table(table)
+        else:
+            replace(channel.with_suffix(".levels"), table)
         self.channel = channel
 
-    def poll(self):
+    def poll(self, frame=None):
         now = time.monotonic()
-        if not self.channel or now < self.poll_at:
+        if (
+            (not self.channel and frame is None)
+            or now < self.poll_at
+            or not hasattr(self, "history")
+        ):
             return
         self.poll_at = now + 0.4
-        frame = current(self.channel)
+        frame = frame or current(self.channel)
         if not frame or not frame.progress:
             return
         status, seen, _, serial, changed, target, *_ = frame.progress

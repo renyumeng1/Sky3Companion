@@ -9,6 +9,7 @@ import tarfile
 from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import pc_install as windows
 import setup_mod as setup
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,18 +26,23 @@ FILES = (
     *(f"src/{name}" for name in setup.FILES),
     f"build/{setup.PLUGIN}",
 )
-IMAGES = re.compile(rb"(!\[[^]\n]+\]\()(docs/screenshots/[a-z0-9_-]+\.jpg)(\))")
+IMAGES = re.compile(rb"(!\[[^]\n]+\]\()(docs/screenshots/[a-z0-9_-]+\.(?:jpg|png))(\))")
 
 
 def readme(raw):
     # Keep screenshots in the tagged repository, outside the runtime bundle.
-    url = f"https://raw.githubusercontent.com/renyumeng1/Sky3Companion/v{setup.VERSION}/"
+    url = "https://raw.githubusercontent.com/renyumeng1/Sky3Companion/"
     pictures = {path.decode() for _, path, _ in IMAGES.findall(raw)}
     if not pictures or raw.count(b"](docs/screenshots/") != len(pictures):
         raise ValueError("Review README image paths")
     for path in pictures:
         setup.regular(ROOT / path)
-    return IMAGES.sub(lambda m: m[1] + url.encode() + m[2] + m[3], raw)
+
+    def tagged(m):
+        version = windows.VERSION if m[2].startswith(b"docs/screenshots/pc-") else setup.VERSION
+        return m[1] + f"{url}v{version}/".encode() + m[2] + m[3]
+
+    return IMAGES.sub(tagged, raw)
 
 
 def contents():

@@ -93,7 +93,7 @@ def account_slot():
 
 def top(s):
     return (
-        (s.ui[1] & 6) == 6
+        (s.ui[1] & 0x46) == 6
         and s.ui[3] < 7
         and not (s.ui[4] & 0x8000)
         and not (s.ui[7] & 0x8000)
@@ -105,7 +105,7 @@ def files(s):
     return (
         s.ui[0] == 2
         and s.ui[2] == 6
-        and (s.ui[4] & 0xB006) == 0xB006
+        and (s.ui[4] & 0xB046) == 0xB006
         and s.ui[5] < 4
         and not s.ui[7] & 0x8000
         and not s.ui[12]
@@ -118,7 +118,7 @@ def listing(s, action):
         and s.ui[2] == 6
         and (s.ui[4] & 0x3404) == 0x3404
         and s.ui[5] == s.ui[6] == action
-        and (s.ui[7] & 0xA006) == 0xA006
+        and (s.ui[7] & 0xA046) == 0xA006
         and s.ui[8] <= 100
         and s.ui[9] < 10
         and not s.ui[12]
@@ -130,13 +130,15 @@ def at_slot(s, action, slot):
 
 
 def confirm(s, action, slot):
+    # Bit 0x40 is set while the dialog animates in. The cursor already looks
+    # valid then, but the game can still ignore the first direction press.
     return (
         s.ui[0] == 3
         and s.ui[2] == 6
         and s.ui[5] == s.ui[6] == action
         and s.ui[8] == slot.page
         and s.ui[9] == s.ui[10] == s.ui[11] == slot.row
-        and s.ui[12] & 6 == 6
+        and s.ui[12] & 0x46 == 6
         and s.ui[13] in (0, 1)
         and s.control & 32
     )
@@ -165,11 +167,13 @@ def button(key):
 
 
 class Shortcut:
-    def __init__(self, load, slot=None, cancelled=lambda: False):
+    def __init__(self, load, slot=None, cancelled=lambda: False, *, read=None, press=None):
         self.slot = slot or account_slot()
         self.load = bool(load)
         self.action = int(self.load)
         self.cancelled = cancelled
+        self.read = read or current
+        self.button = press or button
         self.scene = None
         self.deadline = 0
 
@@ -181,7 +185,7 @@ class Shortcut:
         until = time.monotonic() + seconds
         while time.monotonic() < until:
             self.guard()
-            s = current()
+            s = self.read()
             if s and s.scene != self.scene:
                 raise Stop("已切换场景")
             if s and test(s):
@@ -191,17 +195,17 @@ class Shortcut:
 
     def press(self, key, test):
         self.guard()
-        s = current()
+        s = self.read()
         if not s or s.scene != self.scene or not test(s):
             raise Stop("菜单状态已变化，已停止")
-        button(key)
+        self.button(key)
         time.sleep(0.125)
 
     def run(self):
         self.deadline = time.monotonic() + 27
         action = self.action
         old = self.slot.check(self.load)
-        start = current()
+        start = self.read()
         if not start or not start.field or start.lock or start.restriction & 1:
             raise Stop("请在可自由行动时使用")
         self.scene = start.scene
@@ -262,15 +266,14 @@ class Shortcut:
                 raise Stop("存档已更换，已停止")
             self.press("space", lambda v: dialog(v) and v.ui[13] == 0)
         if self.load:
+            loaded = self.slot.path.read_bytes()
+            scene = unpack_from("<I", loaded, 0x26BF4)[0]
+            stamp = unpack_from("<I", loaded, 20)[0]
             until = time.monotonic() + 6
             while time.monotonic() < until:
                 time.sleep(0.10)
-                s = current()
-                if (
-                    s
-                    and s.field
-                    and s.scene == unpack_from("<I", self.slot.path.read_bytes(), 0x26BF4)[0]
-                ):
+                s = self.read()
+                if s and s.field and s.scene == scene and s.ui[22] == stamp:
                     return f"已载入快速存档 {self.slot.number:03}"
             raise Stop("请确认读档结果")
         self.slot.saved(old, self.scene)

@@ -1,7 +1,6 @@
 """A single pass-through Gamescope overlay for the map, speed indicator and notices."""
 
 import json
-import math
 import os
 import subprocess
 import sys
@@ -19,7 +18,7 @@ from gi.repository import GdkX11 as GdkX11  # register get_xid on the GDK window
 
 from history import Journal, Voices
 from history_ui import Art, draw_review
-from map_ui import _draw_chamfered_bar, _draw_text_centered, draw_map
+from map_ui import _draw_chamfered_bar, _draw_text_centered, draw_map, gear
 from navigation import Navigator
 from overview_ui import draw_overview
 from records import Records
@@ -54,39 +53,6 @@ class ReviewLease:
             os.close(self.fd)
             self.fd = None
             self.path.unlink(missing_ok=True)
-
-
-def gear(c, sprite):
-    def rotor():
-        c.scale(100 / 256, 100 / 256)
-        c.set_source_surface(sprite, -128, -130)
-        c.get_source().set_filter(cairo.FILTER_GOOD)
-        c.paint()
-
-    c.save()
-    c.rotate(time.monotonic() * math.tau / 6)
-    rotor()
-    c.restore()
-    c.save()
-    c.arc(0, 0, 10, 0, math.tau)
-    c.clip()
-    rotor()
-    c.restore()
-    c.move_to(-220, -14)
-    c.line_to(-62, -14)
-    c.line_to(-45, 14)
-    c.line_to(-204, 14)
-    c.close_path()
-    c.set_line_width(2)
-    c.set_source_rgba(0.09, 0.15, 0.23, 0.92)
-    c.stroke_preserve()
-    c.set_source_rgba(1, 0.99, 0.92, 0.98)
-    c.fill()
-    c.select_font_face("DejaVu Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-    c.set_source_rgb(0.13, 0.25, 0.36)
-    c.set_font_size(14)
-    c.move_to(-204, 5)
-    c.show_text("High-Speed Mode")
 
 
 class Overlay:

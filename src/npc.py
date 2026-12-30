@@ -349,7 +349,13 @@ def patch_scene(raw, talks):
     return out
 
 
-def reserve_flags(directory, archive):
+def scene_data(entry, archive, overrides):
+    if overrides and entry.name in overrides:
+        return overrides[entry.name]
+    return unpack(entry.payload(archive))
+
+
+def reserve_flags(directory, archive, overrides=None):
     # The original scripts use 0x0000-0x00ff for temporary event state.
     # Allocate outside it, avoiding every flag operand (including those in
     # functions not selected for patching). No engine or monster flags.
@@ -357,7 +363,7 @@ def reserve_flags(directory, archive):
     for entry in entries(directory):
         if not entry.name.endswith("._sn"):
             continue
-        script = unpack(entry.payload(archive))
+        script = scene_data(entry, archive, overrides)
         for match in re.finditer(rb"(?=[\x1e\xa2-\xa5](..))", script, re.S):
             used.add(int.from_bytes(match[1], "little"))
         if len(script) >= 100:
@@ -428,8 +434,8 @@ def extended(raw, previous, available):
     return result
 
 
-def prepare_scenes(directory, archive, *, markers=None):
-    available = reserve_flags(directory, archive)
+def prepare_scenes(directory, archive, *, markers=None, overrides=None, loose=False):
+    available = reserve_flags(directory, archive, overrides)
     report = {"scenes": 0, "actors": 0, "branching": 0, "skipped": []}
     result = []
     pending = []
@@ -438,7 +444,7 @@ def prepare_scenes(directory, archive, *, markers=None):
     for entry in entries(directory):
         if not re.fullmatch(r"[cetmru]\d{4}\._sn", entry.name) or entry.name.startswith("t004"):
             continue
-        raw = unpack(entry.payload(archive))
+        raw = scene_data(entry, archive, overrides)
         if len(raw) < 100 or not u16(raw, 76):
             continue
         try:
@@ -461,7 +467,7 @@ def prepare_scenes(directory, archive, *, markers=None):
             changed = patch_scene(raw, talks)
         if markers is not None:
             markers[entry.index] = talks
-        result.append((entry, encode(changed)))
+        result.append((entry, changed if loose else encode(changed)))
         report["scenes"] += 1
         report["actors"] += sum(len(t.actors) for t in talks)
         report["branching"] += sum(len(t.actors) for t in talks if t.flags)

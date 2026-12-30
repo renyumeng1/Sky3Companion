@@ -54,6 +54,9 @@ static void release_atlases(void) {
 }
 
 static HRESULT WINAPI reset_graphics(SkyDevice *d, D3DPRESENT_PARAMETERS *p) {
+#ifdef SKY3_WINDOWS
+    pc_reset();
+#endif
     release_atlases();
     return device_api->Reset(d, p);
 }
